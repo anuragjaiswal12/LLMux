@@ -1,0 +1,21 @@
+package dev.llmux.api.dto;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotEmpty;
+
+import java.util.List;
+
+@JsonIgnoreProperties(ignoreUnknown = true)
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public record ChatRequest(
+        @NotBlank String model,
+        @NotEmpty @Valid List<Message> messages,
+        double temperature,
+        @JsonProperty("max_tokens") Integer maxTokens,
+        Boolean stream
+) {
+}
