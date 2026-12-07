@@ -2,3 +2,7 @@ llmux:
   dev-provider:
     base-url: http://localhost:11434/v1
     api-key: ollama
+
+logging:
+  level:
+    org.springframework.web: DEBUG

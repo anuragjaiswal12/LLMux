@@ -1,6 +1,9 @@
 spring:
   application:
     name: llmux
+  mvc:
+    problemdetails:
+      enabled: true
 
 server:
   port: 8080

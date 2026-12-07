@@ -20,19 +20,18 @@ public class OpenAiProvider implements LlmProvider{
             @Value("${llmux.dev-provider.base-url}") String baseUrl,
             @Value("${llmux.dev-provider.api-key}") String apiKey
     ){
-        try (HttpClient httpClient = HttpClient.newBuilder()
+        HttpClient httpClient = HttpClient.newBuilder()
                 .version(HttpClient.Version.HTTP_1_1)
                 .connectTimeout(Duration.ofSeconds(5))
-                .build()) {
-            JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(httpClient);
-            requestFactory.setReadTimeout(Duration.ofSeconds(120));
+                .build();
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(httpClient);
+        requestFactory.setReadTimeout(Duration.ofSeconds(120));
 
-            this.restClient = RestClient.builder()
-                    .baseUrl(baseUrl)
-                    .requestFactory(requestFactory)
-                    .defaultHeader("Authorization", "Bearer " + apiKey)
-                    .build();
-        }
+        this.restClient = RestClient.builder()
+                .baseUrl(baseUrl)
+                .requestFactory(requestFactory)
+                .defaultHeader("Authorization", "Bearer " + apiKey)
+                .build();
     }
 
     @Override
