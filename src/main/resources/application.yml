@@ -5,7 +5,7 @@ spring:
     problemdetails:
       enabled: true
   datasource:
-    url: jdbc:postgresql://localhost:8090/llmux
+    url: jdbc:postgresql://localhost:8090/llmux?currentSchema=llmux
     username: llmux
     password: ${DB_PASSWORD}
   flyway:
