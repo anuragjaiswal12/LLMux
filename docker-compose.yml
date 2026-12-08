@@ -6,7 +6,23 @@ services:
       - "11434:11434"
     volumes:
       - ollama-data:/root/.ollama
+  postgres:
+    image: postgres:17
+    container_name: llmux-postgres
+    environment:
+      POSTGRES_DB: llmux
+      POSTGRES_USER: llmux
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-llmux}
+    ports:
+      - "8090:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U llmux -d llmux" ]
+      interval: 5s
+      retries: 10
 
 
 volumes:
   ollama-data:
+  postgres-data:
