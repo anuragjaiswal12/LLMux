@@ -2,13 +2,13 @@ package dev.llmux.api;
 
 import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.api.dto.ChatResponse;
+import dev.llmux.api.error.GatewayException;
 import dev.llmux.chat.ChatService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.server.ResponseStatusException;
 
 @RestController
 public class ChatController {
@@ -22,7 +22,11 @@ public class ChatController {
     @PostMapping("/v1/chat/completions")
     public ChatResponse chat(@Valid @RequestBody ChatRequest request){
         if(Boolean.TRUE.equals(request.stream())){
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Streaming is not supported yet");
+            throw new GatewayException(
+                    HttpStatus.BAD_REQUEST,
+                    "invalid_request_error",
+                    "Streaming is not supported yet"
+            );
         }
         return chatService.chat(request);
     }
