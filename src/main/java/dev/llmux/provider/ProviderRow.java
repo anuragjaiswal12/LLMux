@@ -1,4 +1,4 @@
 package dev.llmux.provider;
 
-public record ProviderRow(Long id, String code, String configJson, String encryptedSecret) {
+public record ProviderRow(long id, String code, String configJson, String encryptedSecret) {
 }

@@ -3,12 +3,12 @@ package dev.llmux.routing;
 import dev.llmux.provider.LlmProvider;
 
 public record Route(
-        Long modelId,
+        long modelId,
         String modelName,
-        Long providerId,
+        long providerId,
         String providerCode,
         String providerModelName,
-        Integer priority,
+        int priority,
         LlmProvider provider
 ) {
 }

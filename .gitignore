@@ -36,3 +36,6 @@ build/
 # Python
 .venv/
 __pycache__/
+
+# Local secrets
+.env
