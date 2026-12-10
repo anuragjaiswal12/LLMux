@@ -7,3 +7,6 @@ spring:
 logging:
   level:
     org.springframework.web: DEBUG
+
+llmux:
+  admin-key: dev-admin-key

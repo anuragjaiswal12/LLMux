@@ -25,3 +25,4 @@ management:
 
 llmux:
   registry-reload: 30s
+  admin-key: ${LLMUX_ADMIN_KEY:}
