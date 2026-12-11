@@ -3,6 +3,7 @@ package dev.llmux.chat;
 import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.api.dto.ChatResponse;
 import dev.llmux.api.error.GatewayException;
+import dev.llmux.key.VirtualKey;
 import dev.llmux.routing.ModelRegistry;
 import dev.llmux.routing.Route;
 import org.springframework.http.HttpStatus;
@@ -19,7 +20,14 @@ public class ChatService {
         this.registry = registry;
     }
 
-    public ChatResponse chat(ChatRequest request){
+    public ChatResponse chat(VirtualKey virtualKey, ChatRequest request){
+        if(!virtualKey.allows(request.model())){
+            throw new GatewayException(
+                    HttpStatus.FORBIDDEN,
+                    "model_not_allowed",
+                    "This key is not allowed to use the model '" + request.model() + "'"
+            );
+        }
         List<Route> routes = registry.routes(request.model());
         if (routes.isEmpty()){
             throw new GatewayException(
