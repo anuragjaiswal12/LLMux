@@ -1,18 +1,19 @@
 package dev.llmux.key;
 
+import dev.llmux.api.admin.CreateKeyRequest;
+import dev.llmux.api.error.GatewayException;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.OffsetDateTime;
-import java.util.Base64;
-import java.util.HexFormat;
-import java.util.Optional;
-import java.util.Set;
+import java.util.*;
 
 @Service
 public class VirtualKeyService {
@@ -56,6 +57,80 @@ public class VirtualKeyService {
                         keyRow.expiresAt(),
                         allowedModels(keyRow.id())
                 ));
+    }
+
+    @Transactional
+    public CreatedKey create(CreateKeyRequest request){
+        boolean teamExists = jdbc.sql("SELECT EXIST (SELECT 1 FROM teams WHERE id = :id")
+                .param("id", request.teamId())
+                .query(Boolean.class)
+                .single();
+
+        if(!teamExists){
+            throw new GatewayException(
+                    HttpStatus.BAD_REQUEST,
+                    "team_not_found",
+                    "No team with id " + request.teamId()
+            );
+        }
+
+        // De-duplicate: the table's primary key would reject the same model twice
+        List<String> models = request.allowedModels() == null
+                ? List.of()
+                : List.copyOf(new LinkedHashSet<>(request.allowedModels()));
+
+        List<Long> modelIds = new ArrayList<>();
+        for(String name : models){
+            long modelId = jdbc.sql("SELECT id FROM models WHERE name = :name")
+                    .param("name", name)
+                    .query(Long.class)
+                    .optional()
+                    .orElseThrow(() -> new GatewayException(
+                            HttpStatus.BAD_REQUEST,
+                            "model_not_found",
+                            "Unknown model '" + name + "'"
+                    ));
+            modelIds.add(modelId);
+        }
+
+        String rawKey = generateKey();
+        long keyId = jdbc.sql("""
+                        INSERT INTO virtual_keys (key_hash, key_prefix, team_id, owner_id,
+                                                  budget_limit_micros, rpm_limit, tpm_limit, expires_at)
+                        VALUES (:hash, :prefix, :teamId, :ownerId, :budget, :rpm, :tpm, :expiresAt)
+                        RETURNING id
+                """)
+                .param("hash", sha256Hex(rawKey))
+                .param("prefix", displayPrefix(rawKey))
+                .param("teamId", request.teamId())
+                .param("ownerId", request.ownerId())
+                .param("budget", request.budgetLimitMicros())
+                .param("rpm", request.rpmLimit())
+                .param("tpm", request.tpmLimit())
+                .param("expiresAt", request.expiresAt())
+                .query(Long.class)
+                .single();
+        for (long modelId : modelIds){
+            jdbc.sql("INSERT INTO virtual_key_allowed_models (virtual_key_id, model_id) VALUES (:keyId, :modelId)")
+                    .param("keyId", keyId)
+                    .param("modelId", modelId)
+                    .update();
+        }
+
+        return new CreatedKey(keyId, rawKey, displayPrefix(rawKey), request.teamId(), models, request.expiresAt());
+    }
+
+    public void revoke(long keyId){
+        int updated = jdbc.sql("UPDATE virtual_keys SET is_active = FALSE WHERE id = :id")
+                .param("id", keyId)
+                .update();
+        if(updated == 0){
+            throw new GatewayException(
+                    HttpStatus.NOT_FOUND,
+                    "key_not_found",
+                    "No key with id " + keyId
+            );
+        }
     }
 
     private Set<String> allowedModels(long keyId){
