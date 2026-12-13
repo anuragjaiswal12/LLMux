@@ -41,6 +41,21 @@ public class ApiKeyAuthFilter extends OncePerRequestFilter {
             return;
         }
         VirtualKey key = virtualKeyService.findByRawKey(rawKey).orElse(null);
+        if (key == null) {
+            reject(response, "Invalid API key");
+            return;
+        }
+        if (!key.active()) {
+            reject(response, "This API key has been revoked");
+            return;
+        }
+        if (key.isExpired()) {
+            reject(response, "This API key has expired");
+            return;
+        }
+
+        request.setAttribute(KEY_ATTRIBUTE, key);
+        filterChain.doFilter(request, response);
     }
 
     private void reject(HttpServletResponse response, String message) throws IOException{

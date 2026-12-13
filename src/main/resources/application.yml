@@ -24,5 +24,6 @@ management:
       show-details: always
 
 llmux:
-  registry-reload: 30s
   admin-key: ${LLMUX_ADMIN_KEY:}
+  registry-reload: 30s
+  key-prefix: ${LLMUX_KEY_PREFIX:llmux}
