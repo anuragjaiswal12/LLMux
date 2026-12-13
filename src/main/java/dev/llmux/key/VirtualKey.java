@@ -11,7 +11,7 @@ public record VirtualKey(
         Set<String> allowedModels
 ) {
     public boolean isExpired() {
-        return expiresAt != null && expiresAt.isAfter(OffsetDateTime.now());
+        return expiresAt != null && !expiresAt.isAfter(OffsetDateTime.now());
     }
 
     public boolean allows(String model){
