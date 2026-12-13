@@ -8,6 +8,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -15,6 +16,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 
+@Component
 public class AdminKeyFilter extends OncePerRequestFilter {
 
     private static final Logger log = LoggerFactory.getLogger(AdminKeyFilter.class);
@@ -22,7 +24,7 @@ public class AdminKeyFilter extends OncePerRequestFilter {
     private final byte[] adminKey;
     private final JsonMapper jsonMapper;
 
-    public AdminKeyFilter(@Value("${llmux.admin-key}") String adminKey, JsonMapper jsonMapper){
+    public AdminKeyFilter(@Value("${llmux.admin-key:}") String adminKey, JsonMapper jsonMapper){
         this.adminKey = adminKey.getBytes(StandardCharsets.UTF_8);
         this.jsonMapper = jsonMapper;
         if(adminKey.isBlank()){
@@ -40,7 +42,7 @@ public class AdminKeyFilter extends OncePerRequestFilter {
         String token = AuthSupport.bearerToken(request);
         boolean isValid = this.adminKey.length > 0
                 && token != null
-                && MessageDigest.isEqual(this.adminKey, token.getBytes(token));
+                && MessageDigest.isEqual(this.adminKey, token.getBytes(StandardCharsets.UTF_8));
         if(!isValid){
             AuthSupport.reject(
                     response,
