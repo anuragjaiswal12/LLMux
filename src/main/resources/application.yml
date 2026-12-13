@@ -4,6 +4,12 @@ spring:
   mvc:
     problemdetails:
       enabled: true
+  datasource:
+    url: jdbc:postgresql://localhost:8090/llmux?currentSchema=llmux
+    username: llmux
+    password: ${DB_PASSWORD}
+  flyway:
+    locations: classpath:db/migration
 
 server:
   port: 8080
@@ -16,3 +22,8 @@ management:
   endpoint:
     health:
       show-details: always
+
+llmux:
+  admin-key: ${LLMUX_ADMIN_KEY:}
+  registry-reload: 30s
+  key-prefix: ${LLMUX_KEY_PREFIX:llmux}

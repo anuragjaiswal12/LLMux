@@ -1,8 +1,9 @@
+import os
 from openai import OpenAI
 
 client = OpenAI(
     base_url="http://localhost:8080/v1",   # LLMux instead of api.openai.com
-    api_key="not-checked-yet",             # Sprint 2: a real sk-llmux- key
+    api_key=os.environ["LLMUX_KEY"],             # Sprint 2: a real sk-llmux- key
 )
 
 response = client.chat.completions.create(

@@ -1,8 +1,12 @@
-llmux:
-  dev-provider:
-    base-url: http://localhost:11434/v1
-    api-key: ollama
+spring:
+  datasource:
+    password: llmux
+  flyway:
+    locations: classpath:db/migration,classpath:db/dev
 
 logging:
   level:
     org.springframework.web: DEBUG
+
+llmux:
+  admin-key: dev-admin-key

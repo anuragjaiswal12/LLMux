@@ -12,3 +12,87 @@
 - **Differently:** add dependencies sprint by sprint; turn on DEBUG for `org.springframework.web`
   before guessing, because the 400 body hides the real cause.
 - **Time:** planned 9.5 h, actual 3 h.
+
+## Sprint 2 (v0.2) — Schema, virtual keys, routing table
+- **Shipped (Part A):**
+    - PostgreSQL + Flyway: V1 creates the `llmux` schema, V2–V8 the tables (providers, models,
+      model_routes, teams, virtual_keys, virtual_key_allowed_models, pricing). Money is BIGINT micro-USD.
+    - Dev-only repeatable seed (`db/dev/R__dev_providers.sql`) for Ollama and WireMock,
+      idempotent with `ON CONFLICT DO NOTHING`.
+    - `ModelRegistry` loads active routes and current prices (`DISTINCT ON`) every 30 s into an
+      immutable snapshot, swapped through one volatile reference. Requests never hit the DB for routing.
+    - `ProviderFactory` builds adapters from `providers` rows (JSONB config); the provider URL
+      is no longer in `application-dev.yml`.
+    - Upstream gets `provider_model_name`; the client gets back the model name it asked for.
+    - Errors use OpenAI's shape: unknown model → 400 `model_not_found` (closes the Sprint 1 gap),
+      `stream: true` → 400 until streaming lands in Sprint 6.
+    - Disabling a route in the DB takes effect within 30 s, with no restart.
+- **Shipped (Part B):**
+    - `VirtualKeyService`: `sk-<name>-` keys from `SecureRandom` (256 bits). The database stores
+      the SHA-256 hash and a display prefix, never the key itself. The brand name comes from
+      `llmux.key-prefix`; the `sk-` shape stays in code.
+    - `ApiKeyAuthFilter` on `/v1/**`: unknown, revoked or expired key → 401 in OpenAI's error
+      shape. The model allowlist is checked in `ChatService` (403), because the model is in the
+      request body and a filter can't read the body without buffering it.
+    - `AdminKeyFilter` on `/api/**`: constant-time key comparison, and an unset key rejects
+      every request (fail closed).
+    - Endpoints: create team, create key with allowed models, revoke key. Key creation is one
+      transaction, so a failed allowlist insert can't leave a key that may use every model.
+    - Validation errors on request bodies use the OpenAI error shape too.
+    - `@WebMvcTest` tests: no key, unknown key, revoked, expired, model outside the allowlist,
+      valid key, and wrong/correct admin key.
+- **Broke:**
+    - The app couldn't connect at all: `invalid value for parameter "TimeZone": "Asia/Calcutta"`.
+      On Windows the JVM reports IST as `Asia/Calcutta`, and the newly pulled `postgres:17`
+      image no longer ships that legacy alias. Older projects worked only because their cached
+      images were older. Fix: pin the JVM to UTC (`main()` and the Surefire `argLine`).
+      Lesson: server JVMs shouldn't inherit the host's time zone.
+    - `docker compose down -v` (to reset the DB) also deleted the `ollama-data` volume, so Ollama
+      answered `404 model not found`, which reached the client as a bare 500.
+      Lesson: `-v` removes every named volume; remove a single volume instead.
+      Provider errors as 500 remain a known gap until Sprint 7.
+    - The first `ModelRegistry` caught errors on the startup load too, so a broken query would
+      start the app with no routes and `contextLoads` would still pass. Split it: `init()` fails
+      fast at startup, the scheduled `reload()` keeps the last good snapshot.
+    - The app failed to start with `Could not resolve placeholder 'llmux.key-prefix'`: I had
+      written the Java but not added the property to `application.yml`.
+      Lesson: add a property in the same commit as the `@Value` that reads it.
+    - Wrong keys got a silent `200` with an empty body. `ApiKeyAuthFilter` stopped after the
+      lookup, with no checks and no `chain.doFilter`. The test output showed `Handler = null`,
+      which means the request never left the filter.
+      Lesson: a filter must end every path in either a rejection or `doFilter`.
+    - A wrong admin key reached the controller (201). `AdminKeyFilter` had no `@Component`, so
+      Spring never ran it. The test for the wrong key caught it; the test for the right key
+      would have passed anyway.
+      Lesson: always write the negative test.
+    - Creating a key returned a bare 500: the team check read `SELECT EXIST (...` with the
+      closing `)` missing. Both test classes mock `VirtualKeyService`, so no test ever ran the SQL.
+      Lesson: `@WebMvcTest` tests the HTTP layer, not the queries; services need a real-database
+      test (Testcontainers, Sprint 3).
+    - Every key's display prefix was `sk-l`: `displayPrefix` cut at a fixed 4 characters instead
+      of `keyPrefix.length() + 4`. Found in review, not by a test.
+    - Known gaps: key lookup takes two queries per request; a database outage during auth
+      returns Boot's default 500 instead of the OpenAI error shape.
+- **Decisions:**
+    - Tables live in their own `llmux` schema instead of `public` (`currentSchema` in the JDBC URL).
+    - No versioned seed migrations. Migrations own the schema; the provider catalogue is
+      admin-managed, so prod starts empty and only the dev profile seeds Ollama and WireMock.
+    - `usage_logs` deferred to Sprint 8 (V9), so its columns follow the Kafka `UsageEvent`
+      instead of being locked in early.
+    - `JdbcClient`, not JPA: the important queries are PostgreSQL-specific (`DISTINCT ON`, JSONB,
+      `ON CONFLICT`), hot state lives in Redis, and every query stays visible.
+    - Primitives for NOT NULL columns, wrappers only for values that can be absent.
+    - SHA-256 for virtual keys, not bcrypt: the keys are random, so a slow hash adds nothing,
+      and bcrypt's salt would make `WHERE key_hash = ?` impossible.
+    - Revoking sets `is_active = false` instead of deleting, so usage logs and the future audit
+      log keep their history.
+    - No prefix check in the key lookup, so keys issued under an old brand name keep working
+      after `llmux.key-prefix` changes.
+    - Plain servlet filters for now; Sprint 12 moves them into Spring Security filter chains,
+      and the key logic stays.
+    - If Sprint 3 caches key lookups in Redis, a revoked key keeps working until the entry
+      expires; decide between a short TTL and no cache then.
+- **Differently:** check what a cleanup command deletes before running it; pin image tags and
+  know that a fresh pull can behave differently from a cached one; write the failing test first
+  for every filter.
+- **Time:** planned 12.5 h; actual 5 h (Part A) + 5 h (Part B).

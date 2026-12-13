@@ -18,4 +18,7 @@ public record ChatRequest(
         @JsonProperty("max_tokens") Integer maxTokens,
         Boolean stream
 ) {
+    public ChatRequest withModel(String newModel) {
+        return new ChatRequest(newModel, messages, temperature, maxTokens, stream);
+    }
 }

@@ -10,4 +10,7 @@ public record ChatResponse(
         List<Choice> choices,
         Usage usage
 ) {
+    public ChatResponse withModel(String newModel) {
+        return new ChatResponse(id, object, created, newModel, choices, usage);
+    }
 }
