@@ -1,6 +1,6 @@
 services:
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.21
     container_name: llmux-ollama
     ports:
       - "11434:11434"
