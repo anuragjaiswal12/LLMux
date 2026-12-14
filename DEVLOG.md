@@ -96,3 +96,42 @@
   know that a fresh pull can behave differently from a cached one; write the failing test first
   for every filter.
 - **Time:** planned 12.5 h; actual 5 h (Part A) + 5 h (Part B).
+
+## Sprint 3 (v0.3) — Rate limits (in progress)
+- **Shipped (so far):**
+    - Redis 7.4 in docker-compose and the Data Redis starter; `/actuator/health` reports Redis.
+      No volume: rate-limit counters expire every minute, and budget state (Sprint 4) can be
+      rebuilt from PostgreSQL.
+    - Ollama image pinned to the version already running.
+    - The `llmux` schema moved from the JDBC URL into config: `spring.datasource.hikari.schema`
+      for the app's connections, `spring.flyway.default-schema` for migrations.
+    - `IntegrationTest` base class: PostgreSQL 17 and Redis 7.4 from Testcontainers, wired in with
+      `@ServiceConnection`. Tests no longer need docker-compose running, and run without the dev
+      profile against an empty catalogue.
+    - `VirtualKeyServiceTest` against a real database: create → find → revoke, and unknown team
+      → 400. It would have caught both Sprint 2 key-creation bugs.
+- **Broke:**
+    - Under Testcontainers, Flyway created every table in `public`, and `ModelRegistry` failed with
+      `relation "model_routes" does not exist`. `@ServiceConnection` gives Flyway its own
+      `DataSource` built from the connection details, so `hikari.schema` never reached it; the log
+      showed Flyway finishing before HikariPool-1 even started. Fix: `spring.flyway.default-schema`.
+      Lesson: the app's pool and Flyway's connections are configured separately; set the schema
+      on both.
+    - The dev seed (`R__dev_providers`) ran in tests with no profile active: a stale copy from
+      an earlier layout was still in `target/classes/db/migration`. Maven never deletes old files
+      from `target/`. Fix: `mvn clean`. Lesson: when the classpath behaves differently from `src/`,
+      clean first.
+- **Decisions:**
+    - Singleton containers, started once in a static block, instead of `@Testcontainers` and
+      `@Container`: Spring caches the test context across classes, and `@Container` would stop
+      the database underneath a cached context.
+    - Redis in tests is a plain `GenericContainer` with `@ServiceConnection(name = "redis")`,
+      so there's no extra Testcontainers module.
+    - Test data: rows a test owns get unique names; shared reference rows are inserted with
+      `ON CONFLICT DO NOTHING`.
+    - No Redis cache for key lookups (the open question from Sprint 2): two indexed queries are
+      cheap, and with a cache a revoked key keeps working until its entry expires. Revisit after
+      the k6 load test in Sprint 11.
+- **Differently:** when several tests fail, read the last `Caused by:` of the first stack trace;
+  the rest were only "ApplicationContext failure threshold exceeded".
+- **Time:** planned 9.5 h; actual 2 h.
