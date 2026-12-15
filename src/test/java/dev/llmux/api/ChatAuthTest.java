@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.mockito.Mockito.*;
+import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -124,6 +125,25 @@ public class ChatAuthTest {
         callWithKey()
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.model").value("llama3.2:1b"));
+    }
+
+    @Test
+    void zeroMaxTokensIs400() throws Exception{
+        givenKey(new VirtualKey(1, 1, true, null, Set.of()));
+        mvc.perform(
+                post("/v1/chat/completions")
+                        .header("Authorization", "Bearer " + RAW_KEY)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"model": "llama3.2:1b",
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "max_tokens": 0}
+                                """)
+        )
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.type").value("invalid_request_error"))
+                .andExpect(jsonPath("$.error.message").value(containsString("maxTokens")));
+        verifyNoInteractions(modelRegistry);
     }
 
     private void givenKey(VirtualKey virtualKey){
