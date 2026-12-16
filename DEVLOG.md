@@ -110,6 +110,18 @@
       profile against an empty catalogue.
     - `VirtualKeyServiceTest` against a real database: create → find → revoke, and unknown team
       → 400. It would have caught both Sprint 2 key-creation bugs.
+    - `max_tokens` must be positive. A negative value would have produced a negative estimate
+      and lowered the key's TPM counter, bypassing the limit.
+    - `TokenEstimator`: `estimate()` (UTF-8 bytes ÷ 4 per message + chat-template overhead +
+      `max_tokens`) for the TPM check, and `promptUpperBound()` (one token per byte) plus
+      `maxCompletionTokens()` for budget reservations in Sprint 4. Counts are `long`, so
+      `max_tokens` near `Integer.MAX_VALUE` can't overflow into a negative estimate.
+    - `VirtualKey` now carries `rpmLimit` and `tpmLimit`.
+    - Naive `RateLimiter`: one Redis hash per key, `rl:{keyId}` with `requests` and `tokens`,
+      expiring 60 s after the window's first request; over the limit → 429 `rate_limit_exceeded`.
+      Sequential tests for RPM, TPM, rejected requests not being counted, and the expiry.
+    - `RateLimiterConcurrencyTest`: 50 requests released at once by a `CountDownLatch` against
+      one key with RPM = 10. Disabled until Step 6, because it fails on purpose.
 - **Broke:**
     - Under Testcontainers, Flyway created every table in `public`, and `ModelRegistry` failed with
       `relation "model_routes" does not exist`. `@ServiceConnection` gives Flyway its own
@@ -121,6 +133,13 @@
       an earlier layout was still in `target/classes/db/migration`. Maven never deletes old files
       from `target/`. Fix: `mvn clean`. Lesson: when the classpath behaves differently from `src/`,
       clean first.
+    - The naive `RateLimiter` (read the counters, compare, then `HINCRBY`) let 50 of 50 parallel
+      requests through a key with RPM = 10. All 50 `HMGET`s reached Redis before the first write,
+      so every request saw `requests = 0`. Each Redis command is atomic, but the four commands
+      of one check are not. Fix: `rate_limit.lua` (Step 6).
+    - Known gaps: a request whose estimate alone is over the key's TPM gets a 429 it can never
+      pass, so a client would retry forever (Step 7); with the default `max_tokens` of 1024, a key
+      with a TPM below about 1,030 rejects every request that doesn't set `max_tokens` (Sprint 4).
 - **Decisions:**
     - Singleton containers, started once in a static block, instead of `@Testcontainers` and
       `@Container`: Spring caches the test context across classes, and `@Container` would stop
@@ -132,6 +151,19 @@
     - No Redis cache for key lookups (the open question from Sprint 2): two indexed queries are
       cheap, and with a cache a revoked key keeps working until its entry expires. Revisit after
       the k6 load test in Sprint 11.
+    - Bytes ÷ 4 instead of a real tokenizer for the TPM estimate: every model family tokenizes
+      differently, and Sprint 4's settle step replaces the estimate with real usage anyway.
+    - Two prompt counts for two jobs. TPM uses the rough bytes ÷ 4, because a small overshoot is
+      fine and false 429s should be rare. The budget uses one token per byte, which is a true upper
+      bound because every token covers at least one byte, so the reservation can never be below
+      the real cost. Template overhead is 8 per message, above the 3–5 that common templates use,
+      so the bound holds.
+    - The rate limit runs after the allowlist (403) and the model lookup (400), so a bad request
+      doesn't use up quota, and before the provider call, so a rejected request costs nothing.
+      Rejected requests aren't counted.
+    - Fixed one-minute window started by the first request. It allows up to twice the limit across
+      a window boundary; a sliding window can come later if that ever matters.
 - **Differently:** when several tests fail, read the last `Caused by:` of the first stack trace;
-  the rest were only "ApplicationContext failure threshold exceeded".
-- **Time:** planned 9.5 h; actual 2 h.
+  the rest were only "ApplicationContext failure threshold exceeded". Write the sequential test
+  before the concurrent one, so a concurrent failure can only mean a race.
+- **Time:** planned 9.5 h; actual 3 h.
