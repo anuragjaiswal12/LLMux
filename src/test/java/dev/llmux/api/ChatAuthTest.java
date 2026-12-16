@@ -70,7 +70,7 @@ public class ChatAuthTest {
 
     @Test
     void revokedKeyIs401() throws Exception{
-        givenKey(new VirtualKey(1, 1, false, null, Set.of()));
+        givenKey(new VirtualKey(1, 1, false, null, Set.of(), 100, 100_000));
         callWithKey()
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error.message").value("This API key has been revoked"));
@@ -78,7 +78,7 @@ public class ChatAuthTest {
 
     @Test
     void expiredKeyIs401() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, OffsetDateTime.now().minusHours(1), Set.of()));
+        givenKey(new VirtualKey(1, 1, true, OffsetDateTime.now().minusHours(1), Set.of(), 100, 100_000));
         callWithKey()
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error.message").value("This API key has expired"));
@@ -86,7 +86,7 @@ public class ChatAuthTest {
 
     @Test
     void modelOutsideAllowlistIs403() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, null, Set.of("qwen2.5:0.5b")));
+        givenKey(new VirtualKey(1, 1, true, null, Set.of("qwen2.5:0.5b"), 100, 100_000));
         callWithKey()
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.error.type").value("model_not_allowed"));
@@ -95,7 +95,7 @@ public class ChatAuthTest {
 
     @Test
     void validKeyReachesProvider() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, null, Set.of()));
+        givenKey(new VirtualKey(1, 1, true, null, Set.of(), 100, 100_000));
         LlmProvider llmProvider = mock(LlmProvider.class);
         when(llmProvider.chat(any()))
                 .thenReturn(
@@ -129,7 +129,7 @@ public class ChatAuthTest {
 
     @Test
     void zeroMaxTokensIs400() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, null, Set.of()));
+        givenKey(new VirtualKey(1, 1, true, null, Set.of(), 100, 100_000));
         mvc.perform(
                 post("/v1/chat/completions")
                         .header("Authorization", "Bearer " + RAW_KEY)

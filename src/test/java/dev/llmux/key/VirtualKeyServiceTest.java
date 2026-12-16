@@ -49,6 +49,8 @@ public class VirtualKeyServiceTest extends IntegrationTest {
 
         VirtualKey foundedKey = virtualKeyService.findByRawKey(createdKey.key()).orElseThrow();
         assertThat(foundedKey.active()).isTrue();
+        assertThat(foundedKey.rpmLimit()).isEqualTo(10);
+        assertThat(foundedKey.tpmLimit()).isEqualTo(10_000);
         assertThat(foundedKey.allowedModels()).containsExactly("test-model");
 
         virtualKeyService.revoke(createdKey.id());

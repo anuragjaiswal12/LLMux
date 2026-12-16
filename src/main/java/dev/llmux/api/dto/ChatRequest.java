@@ -14,7 +14,7 @@ import java.util.List;
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record ChatRequest(
         @NotBlank String model,
-        @NotEmpty @Valid List<Message> messages,
+        @NotEmpty @Valid List<@Valid Message> messages,
         Double temperature,
         @Positive @JsonProperty("max_tokens") Integer maxTokens,
         Boolean stream
