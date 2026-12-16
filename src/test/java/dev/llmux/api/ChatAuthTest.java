@@ -5,6 +5,8 @@ import dev.llmux.chat.ChatService;
 import dev.llmux.key.VirtualKey;
 import dev.llmux.key.VirtualKeyService;
 import dev.llmux.provider.LlmProvider;
+import dev.llmux.ratelimit.RateLimiter;
+import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
 import dev.llmux.routing.Route;
 import org.junit.jupiter.api.Test;
@@ -27,7 +29,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@Import(ChatService.class)      // the real service, so the allowlist check is tested too
+@Import({ChatService.class, TokenEstimator.class})      // the real service, so the allowlist check is tested too, real estimator: plain logic
 @WebMvcTest(ChatController.class)
 public class ChatAuthTest {
 
@@ -41,6 +43,9 @@ public class ChatAuthTest {
 
     @MockitoBean
     VirtualKeyService virtualKeyService;
+
+    @MockitoBean
+    RateLimiter rateLimiter;    // needs Redis, so mock it; the mock's check() does nothing
 
     @MockitoBean
     ModelRegistry modelRegistry;

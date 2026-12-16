@@ -4,6 +4,8 @@ import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.api.dto.ChatResponse;
 import dev.llmux.api.error.GatewayException;
 import dev.llmux.key.VirtualKey;
+import dev.llmux.ratelimit.RateLimiter;
+import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
 import dev.llmux.routing.Route;
 import org.springframework.http.HttpStatus;
@@ -15,9 +17,13 @@ import java.util.List;
 public class ChatService {
 
     private final ModelRegistry registry;
+    private final TokenEstimator tokenEstimator;
+    private final RateLimiter rateLimiter;
 
-    public ChatService(ModelRegistry registry){
+    public ChatService(ModelRegistry registry, TokenEstimator tokenEstimator, RateLimiter rateLimiter){
         this.registry = registry;
+        this.tokenEstimator = tokenEstimator;
+        this.rateLimiter = rateLimiter;
     }
 
     public ChatResponse chat(VirtualKey virtualKey, ChatRequest request){
@@ -36,6 +42,8 @@ public class ChatService {
                     "The model '" + request.model() + "' does not exist or has no active provider"
             );
         }
+
+        this.rateLimiter.check(virtualKey, tokenEstimator.estimate(request));
 
         Route route = routes.getFirst();
 
