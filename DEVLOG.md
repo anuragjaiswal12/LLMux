@@ -97,8 +97,8 @@
   for every filter.
 - **Time:** planned 12.5 h; actual 5 h (Part A) + 5 h (Part B).
 
-## Sprint 3 (v0.3) — Rate limits (in progress)
-- **Shipped (so far):**
+## Sprint 3 (v0.3) — Rate limits
+- **Shipped:**
     - Redis 7.4 in docker-compose and the Data Redis starter; `/actuator/health` reports Redis.
       No volume: rate-limit counters expire every minute, and budget state (Sprint 4) can be
       rebuilt from PostgreSQL.
@@ -117,11 +117,21 @@
       `maxCompletionTokens()` for budget reservations in Sprint 4. Counts are `long`, so
       `max_tokens` near `Integer.MAX_VALUE` can't overflow into a negative estimate.
     - `VirtualKey` now carries `rpmLimit` and `tpmLimit`.
-    - Naive `RateLimiter`: one Redis hash per key, `rl:{keyId}` with `requests` and `tokens`,
-      expiring 60 s after the window's first request; over the limit → 429 `rate_limit_exceeded`.
-      Sequential tests for RPM, TPM, rejected requests not being counted, and the expiry.
-    - `RateLimiterConcurrencyTest`: 50 requests released at once by a `CountDownLatch` against
-      one key with RPM = 10. Disabled until Step 6, because it fails on purpose.
+    - `rate_limit.lua`: one Redis hash per key, `rl:{keyId}` with `requests` and `tokens`, in a
+      fixed one-minute window that starts at the key's first request. The script reads, compares
+      and increments in one atomic step (one round trip instead of the naive version's four), and
+      runs `EXPIRE ... NX` on every call so a key can't be left without an expiry. Called through
+      `RedisScript`, which uses `EVALSHA`.
+    - 429 responses carry `Retry-After` plus `x-ratelimit-limit-*` and `x-ratelimit-remaining-*`
+      (OpenAI's header names); successful responses carry the same `x-ratelimit-*` headers.
+      `GatewayException` can now carry response headers, and `ChatService` returns a `ChatResult`,
+      so only the controller deals with HTTP.
+    - A request whose estimate alone is over the key's TPM gets 429 `request_too_large` with no
+      `Retry-After`, and nothing is counted.
+    - Tests: sequential limiter tests (RPM, TPM, rejected requests not counted, expiry, remaining
+      counts, `Retry-After`, too large), a `@WebMvcTest` for the 429 headers, and
+      `RateLimiterConcurrencyTest`: 50 requests released at once by a `CountDownLatch` against
+      one key with RPM = 10.
 - **Broke:**
     - Under Testcontainers, Flyway created every table in `public`, and `ModelRegistry` failed with
       `relation "model_routes" does not exist`. `@ServiceConnection` gives Flyway its own
@@ -136,10 +146,12 @@
     - The naive `RateLimiter` (read the counters, compare, then `HINCRBY`) let 50 of 50 parallel
       requests through a key with RPM = 10. All 50 `HMGET`s reached Redis before the first write,
       so every request saw `requests = 0`. Each Redis command is atomic, but the four commands
-      of one check are not. Fix: `rate_limit.lua` (Step 6).
-    - Known gaps: a request whose estimate alone is over the key's TPM gets a 429 it can never
-      pass, so a client would retry forever (Step 7); with the default `max_tokens` of 1024, a key
-      with a TPM below about 1,030 rejects every request that doesn't set `max_tokens` (Sprint 4).
+      of one check are not. Fix: `rate_limit.lua`; the same test now allows exactly 10 of 50 on
+      every run.
+    - Known gaps: the TPM counter keeps each request's estimate for the rest of the minute; it is
+      corrected to real usage only when Sprint 4's settle step lands. With the default
+      `max_tokens` of 1024, a key with a TPM below about 1,030 rejects every request that doesn't
+      set `max_tokens` (now with a clear `request_too_large` message; to revisit in Sprint 4).
 - **Decisions:**
     - Singleton containers, started once in a static block, instead of `@Testcontainers` and
       `@Container`: Spring caches the test context across classes, and `@Container` would stop
@@ -163,7 +175,15 @@
       Rejected requests aren't counted.
     - Fixed one-minute window started by the first request. It allows up to twice the limit across
       a window boundary; a sliding window can come later if that ever matters.
+    - A Lua script instead of `MULTI`/`EXEC`, which can't branch on a value read inside the
+      transaction, or `WATCH`, which aborts and retries under contention and gets slower the busier
+      the key is.
+    - OpenAI's `x-ratelimit-*` header names, so existing clients read them unchanged; the OpenAI
+      Python SDK honours `Retry-After` when it retries a 429.
+    - `request_too_large` is a 429, like OpenAI's own response to oversized requests, but without
+      `Retry-After`, because waiting won't help.
 - **Differently:** when several tests fail, read the last `Caused by:` of the first stack trace;
   the rest were only "ApplicationContext failure threshold exceeded". Write the sequential test
-  before the concurrent one, so a concurrent failure can only mean a race.
-- **Time:** planned 9.5 h; actual 3 h.
+  before the concurrent one, so a concurrent failure can only mean a race. Test Lua scripts with
+  `redis-cli EVAL` before running the Maven suite: a second per try instead of half a minute.
+- **Time:** planned 9.5 h; actual 5 h.
