@@ -17,6 +17,7 @@ public class ApiExceptionHandler {
     public ResponseEntity<ErrorResponse> handle(GatewayException ex){
         return ResponseEntity
                 .status(ex.status())
+                .headers(ex.headers())
                 .body(ErrorResponse.of(ex.type(), ex.getMessage()));
     }
 
