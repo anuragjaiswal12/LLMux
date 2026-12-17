@@ -5,6 +5,7 @@ import dev.llmux.key.VirtualKey;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
@@ -16,8 +17,9 @@ public class RateLimiter {
 
     private static final Duration WINDOW = Duration.ofMinutes(1);
 
-    // Loaded once; Spring sends it to Redis with EVALSHA, and only sends the full script if Redis doesn't have it yet
-    private static final RedisScript<Long> SCRIPT = RedisScript.of(new ClassPathResource("scripts/rate_limit.lua"), Long.class);
+    // The script returns a list of numbers, so the result type is List. Redis integers arrive as Long.
+    @SuppressWarnings("rawtypes")
+    private static final RedisScript<List> SCRIPT = RedisScript.of(new ClassPathResource("scripts/rate_limit.lua"), List.class);
 
     private final StringRedisTemplate redisTemplate;
 
@@ -25,10 +27,21 @@ public class RateLimiter {
         this.redisTemplate = redisTemplate;
     }
 
-    /** Checks and counts the request in one atomic step. Throws 429 if the key is over either limit. */
-    public void check(VirtualKey virtualKey, long estimatedTokens){
-        // StringRedisTemplate sends every argument as a string, so convert them here
-        long result = redisTemplate.execute(
+    /** Checks and counts the request in one atomic step. Returns what's left, or throws 429. */
+    public RateLimitStatus check(VirtualKey virtualKey, long estimatedTokens){
+        // Bigger than a whole minute's allowance: it can never pass, so don't invite a retry.
+        // Checked before Redis, so nothing is counted.
+        if(estimatedTokens > virtualKey.tpmLimit()){
+            throw new GatewayException(
+                    HttpStatus.TOO_MANY_REQUESTS,
+                    "request_too_large",
+                    "This request needs about " + estimatedTokens
+                    + " tokens, but this key allows " + virtualKey.tpmLimit()
+                    + " tokens per minute. Lower max_tokens or shorten the prompt."
+            );
+        }
+
+        List<?> result = redisTemplate.execute(
                 SCRIPT,
                 List.of("rl:{" + virtualKey.id() + "}"),
                 String.valueOf(virtualKey.rpmLimit()),
@@ -37,20 +50,39 @@ public class RateLimiter {
                 String.valueOf(WINDOW.toSeconds())
         );
 
-        if(result == 1){
-            throw new GatewayException(
-                    HttpStatus.TOO_MANY_REQUESTS,
-                    "rate_limit_exceeded",
-                    "Rate limit reached: " + virtualKey.rpmLimit() + " requests per minute"
-            );
+        long outcome = (Long) result.get(0);
+        long requests = (Long) result.get(1);
+        long tokens = (Long) result.get(2);
+        long ttl = (Long) result.get(3);
+
+        RateLimitStatus status = new RateLimitStatus(
+                virtualKey.rpmLimit(),
+                virtualKey.tpmLimit(),
+                Math.max(0, virtualKey.rpmLimit() - requests),
+                Math.max(0, virtualKey.tpmLimit() - tokens),
+                ttl
+        );
+
+        if(outcome == 1){
+            throw rateLimit(virtualKey.rpmLimit() + " requests per minute", status);
         }
 
-        if(result == 2){
-            throw new GatewayException(
-                    HttpStatus.TOO_MANY_REQUESTS,
-                    "rate_limit_exceeded",
-                    "Rate Limit reached: " + virtualKey.tpmLimit() + " tokens per minute"
-            );
+        if(outcome == 2){
+            throw rateLimit(virtualKey.tpmLimit() + " tokens per minute", status);
         }
+
+        return status;
+    }
+
+    private static GatewayException rateLimit(String limit, RateLimitStatus status){
+        HttpHeaders headers = status.toHeaders();
+        // Never tell a client to retry in 0 seconds
+        headers.set(HttpHeaders.RETRY_AFTER, String.valueOf(Math.max(1, status.resetSeconds())));
+        return new GatewayException(
+                HttpStatus.TOO_MANY_REQUESTS,
+                "rate_limit_exceeded",
+                "Rate limit reached: " + limit,
+                headers
+        );
     }
 }

@@ -4,6 +4,7 @@ import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.api.dto.ChatResponse;
 import dev.llmux.api.error.GatewayException;
 import dev.llmux.key.VirtualKey;
+import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
@@ -26,7 +27,7 @@ public class ChatService {
         this.rateLimiter = rateLimiter;
     }
 
-    public ChatResponse chat(VirtualKey virtualKey, ChatRequest request){
+    public ChatResult chat(VirtualKey virtualKey, ChatRequest request){
         if(!virtualKey.allows(request.model())){
             throw new GatewayException(
                     HttpStatus.FORBIDDEN,
@@ -43,11 +44,11 @@ public class ChatService {
             );
         }
 
-        this.rateLimiter.check(virtualKey, tokenEstimator.estimate(request));
+        RateLimitStatus rateLimits = this.rateLimiter.check(virtualKey, tokenEstimator.estimate(request));
 
         Route route = routes.getFirst();
 
         ChatResponse response = route.provider().chat(request.withModel(route.providerModelName()));
-        return response.withModel(request.model());
+        return new ChatResult(response.withModel(request.model()), rateLimits);
     }
 }

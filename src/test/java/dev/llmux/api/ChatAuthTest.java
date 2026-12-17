@@ -1,10 +1,12 @@
 package dev.llmux.api;
 
 import dev.llmux.api.dto.ChatResponse;
+import dev.llmux.api.error.GatewayException;
 import dev.llmux.chat.ChatService;
 import dev.llmux.key.VirtualKey;
 import dev.llmux.key.VirtualKeyService;
 import dev.llmux.provider.LlmProvider;
+import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
@@ -13,6 +15,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.context.annotation.Import;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -26,8 +30,7 @@ import java.util.Set;
 import static org.mockito.Mockito.*;
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @Import({ChatService.class, TokenEstimator.class})      // the real service, so the allowlist check is tested too, real estimator: plain logic
 @WebMvcTest(ChatController.class)
@@ -127,9 +130,18 @@ public class ChatAuthTest {
                                 )
                         )
                 );
+        when(rateLimiter.check(any(), anyLong()))
+                .thenReturn(new RateLimitStatus(
+                        100,
+                        100_000,
+                        99,
+                        99_000,
+                        60
+                ));
         callWithKey()
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.model").value("llama3.2:1b"));
+                .andExpect(jsonPath("$.model").value("llama3.2:1b"))
+                .andExpect(header().string("x-ratelimit-remaining-requests", "99"));
     }
 
     @Test
@@ -149,6 +161,47 @@ public class ChatAuthTest {
                 .andExpect(jsonPath("$.error.type").value("invalid_request_error"))
                 .andExpect(jsonPath("$.error.message").value(containsString("maxTokens")));
         verifyNoInteractions(modelRegistry);
+    }
+
+    @Test
+    void rateLimitedIs429WithRetryAfter() throws Exception{
+        givenKey(new VirtualKey(
+                1,
+                1,
+                true,
+                null,
+                Set.of(),
+                100,
+                100_000
+        ));
+        when(modelRegistry.routes("llama3.2:1b"))
+                .thenReturn(
+                        List.of(
+                                new Route(
+                                        1,
+                                        "llama3.2:1b",
+                                        1,
+                                        "ollama",
+                                        "llama3.2:1b",
+                                        1,
+                                        mock(LlmProvider.class)
+                                )
+                        )
+                );
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.set(HttpHeaders.RETRY_AFTER, "42");
+        when(rateLimiter.check(any(), anyLong()))
+                .thenThrow(new GatewayException(
+                        HttpStatus.TOO_MANY_REQUESTS,
+                        "rate_limit_exceeded",
+                        "Rate limit reached",
+                        headers
+                ));
+        callWithKey()
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().string("Retry-After","42"))
+                .andExpect(jsonPath("$.error.type").value("rate_limit_exceeded"));
     }
 
     private void givenKey(VirtualKey virtualKey){
