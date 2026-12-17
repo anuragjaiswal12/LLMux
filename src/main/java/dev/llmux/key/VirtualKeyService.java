@@ -26,7 +26,7 @@ public class VirtualKeyService {
 
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    private record KeyRow(long id, long teamId, boolean active, OffsetDateTime expiresAt){}
+    private record KeyRow(long id, long teamId, boolean active, OffsetDateTime expiresAt, int rpmLimit, int tpmLimit){}
 
     public VirtualKeyService(JdbcClient jdbc, @Value("${llmux.key-prefix}") String keyPrefix){
         if(!keyPrefix.matches("[A-Za-z0-9_]{1,12}")){
@@ -43,7 +43,7 @@ public class VirtualKeyService {
         // No prefix check: keys issued under an older prefix must keep working.
         // The hash is the lookup, so the prefix is never compared here.
         return jdbc.sql("""
-                SELECT id, team_id, is_active AS active, expires_at
+                SELECT id, team_id, is_active AS active, expires_at, rpm_limit, tpm_limit
                 FROM virtual_keys
                 WHERE key_hash = :hash
                 """)
@@ -55,7 +55,9 @@ public class VirtualKeyService {
                         keyRow.teamId(),
                         keyRow.active(),
                         keyRow.expiresAt(),
-                        allowedModels(keyRow.id())
+                        allowedModels(keyRow.id()),
+                        keyRow.rpmLimit(),
+                        keyRow.tpmLimit()
                 ));
     }
 

@@ -5,11 +5,18 @@ spring:
     problemdetails:
       enabled: true
   datasource:
-    url: jdbc:postgresql://localhost:8090/llmux?currentSchema=llmux
+    url: jdbc:postgresql://localhost:8090/llmux
     username: llmux
     password: ${DB_PASSWORD}
+    hikari:
+      schema: llmux
   flyway:
     locations: classpath:db/migration
+    default-schema: llmux
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
 
 server:
   port: 8080

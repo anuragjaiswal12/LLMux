@@ -4,6 +4,9 @@ import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.api.dto.ChatResponse;
 import dev.llmux.api.error.GatewayException;
 import dev.llmux.key.VirtualKey;
+import dev.llmux.ratelimit.RateLimitStatus;
+import dev.llmux.ratelimit.RateLimiter;
+import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
 import dev.llmux.routing.Route;
 import org.springframework.http.HttpStatus;
@@ -15,12 +18,16 @@ import java.util.List;
 public class ChatService {
 
     private final ModelRegistry registry;
+    private final TokenEstimator tokenEstimator;
+    private final RateLimiter rateLimiter;
 
-    public ChatService(ModelRegistry registry){
+    public ChatService(ModelRegistry registry, TokenEstimator tokenEstimator, RateLimiter rateLimiter){
         this.registry = registry;
+        this.tokenEstimator = tokenEstimator;
+        this.rateLimiter = rateLimiter;
     }
 
-    public ChatResponse chat(VirtualKey virtualKey, ChatRequest request){
+    public ChatResult chat(VirtualKey virtualKey, ChatRequest request){
         if(!virtualKey.allows(request.model())){
             throw new GatewayException(
                     HttpStatus.FORBIDDEN,
@@ -37,9 +44,11 @@ public class ChatService {
             );
         }
 
+        RateLimitStatus rateLimits = this.rateLimiter.check(virtualKey, tokenEstimator.estimate(request));
+
         Route route = routes.getFirst();
 
         ChatResponse response = route.provider().chat(request.withModel(route.providerModelName()));
-        return response.withModel(request.model());
+        return new ChatResult(response.withModel(request.model()), rateLimits);
     }
 }

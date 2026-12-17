@@ -1,6 +1,6 @@
 services:
   ollama:
-    image: ollama/ollama:latest
+    image: ollama/ollama:0.40.21
     container_name: llmux-ollama
     ports:
       - "11434:11434"
@@ -21,7 +21,15 @@ services:
       test: [ "CMD-SHELL", "pg_isready -U llmux -d llmux" ]
       interval: 5s
       retries: 10
-
+  redis:
+    image: redis:7.4-alpine
+    container_name: llmux-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 5s
+      retries: 10
 
 volumes:
   ollama-data:

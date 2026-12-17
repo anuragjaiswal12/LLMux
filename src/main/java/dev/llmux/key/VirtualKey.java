@@ -8,7 +8,9 @@ public record VirtualKey(
         long teamId,
         boolean active,
         OffsetDateTime expiresAt,
-        Set<String> allowedModels
+        Set<String> allowedModels,
+        int rpmLimit,
+        int tpmLimit
 ) {
     public boolean isExpired() {
         return expiresAt != null && !expiresAt.isAfter(OffsetDateTime.now());
