@@ -2,7 +2,9 @@ package dev.llmux.ratelimit;
 
 import dev.llmux.api.error.GatewayException;
 import dev.llmux.key.VirtualKey;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
@@ -14,27 +16,28 @@ public class RateLimiter {
 
     private static final Duration WINDOW = Duration.ofMinutes(1);
 
+    // Loaded once; Spring sends it to Redis with EVALSHA, and only sends the full script if Redis doesn't have it yet
+    private static final RedisScript<Long> SCRIPT = RedisScript.of(new ClassPathResource("scripts/rate_limit.lua"), Long.class);
+
     private final StringRedisTemplate redisTemplate;
 
     public RateLimiter(StringRedisTemplate redisTemplate){
-        this.redisTemplate =  redisTemplate;
+        this.redisTemplate = redisTemplate;
     }
 
-    /**
-     * NAIVE ON PURPOSE (Sprint 3, Step 4): read, compare, then write, as separate Redis calls.
-     * Parallel requests can all read the same old counters and all pass.
-     * Step 6 replaces this with one Lua script that Redis runs atomically.
-     */
-    public void check(VirtualKey virtualKey, long estimatedToken){
-        String redisKey = "rl:{" + virtualKey.id() + "}";
+    /** Checks and counts the request in one atomic step. Throws 429 if the key is over either limit. */
+    public void check(VirtualKey virtualKey, long estimatedTokens){
+        // StringRedisTemplate sends every argument as a string, so convert them here
+        long result = redisTemplate.execute(
+                SCRIPT,
+                List.of("rl:{" + virtualKey.id() + "}"),
+                String.valueOf(virtualKey.rpmLimit()),
+                String.valueOf(virtualKey.tpmLimit()),
+                String.valueOf(estimatedTokens),
+                String.valueOf(WINDOW.toSeconds())
+        );
 
-        // 1. READ
-        List<Object> counters = redisTemplate.opsForHash().multiGet(redisKey, List.of("requests", "tokens"));
-        long requests = toLong(counters.get(0));
-        long tokens = toLong(counters.get(1));
-
-        // 2. COMPARE
-        if(requests + 1 > virtualKey.rpmLimit()){
+        if(result == 1){
             throw new GatewayException(
                     HttpStatus.TOO_MANY_REQUESTS,
                     "rate_limit_exceeded",
@@ -42,25 +45,12 @@ public class RateLimiter {
             );
         }
 
-        if(tokens + estimatedToken > virtualKey.tpmLimit()){
+        if(result == 2){
             throw new GatewayException(
                     HttpStatus.TOO_MANY_REQUESTS,
                     "rate_limit_exceeded",
-                    "Rate limit reached: " + virtualKey.tpmLimit() + " tokens per minute"
+                    "Rate Limit reached: " + virtualKey.tpmLimit() + " tokens per minute"
             );
         }
-
-        // 3. WRITE
-        redisTemplate.opsForHash().increment(redisKey, "requests", 1);
-        redisTemplate.opsForHash().increment(redisKey, "tokens", estimatedToken);
-
-        if(requests == 0){
-            redisTemplate.expire(redisKey, WINDOW);
-        }
-    }
-
-    // Missing field = no requests yet this window
-    private static long toLong(Object value){
-        return value == null ? 0 : Long.parseLong((String) value);
     }
 }

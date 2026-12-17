@@ -24,7 +24,7 @@ public class RateLimiterConcurrencyTest extends IntegrationTest {
     RateLimiter rateLimiter;
 
     @Test
-    @Disabled("Fails on purpose: shows the check-then-act race in the naive RateLimiter. Enabled in Step 6.")
+//    @Disabled("Fails on purpose: shows the check-then-act race in the naive RateLimiter. Enabled in Step 6.")
     void parallelRequestsNeverExceedTheRpmLimit() throws Exception{
         // TPM high enough that only RPM can reject
         VirtualKey virtualKey = new VirtualKey(
