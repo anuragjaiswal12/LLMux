@@ -28,6 +28,9 @@ public class ChatService {
     }
 
     public ChatResult chat(VirtualKey virtualKey, ChatRequest request){
+        // One max_tokens for the TPM estimate, the budget reservation and the upstream call,
+        // so the reply can never be longer than what was reserved
+        request = request.withDefaultMaxTokens(TokenEstimator.DEFAULT_MAX_TOKENS);
         if(!virtualKey.allows(request.model())){
             throw new GatewayException(
                     HttpStatus.FORBIDDEN,
