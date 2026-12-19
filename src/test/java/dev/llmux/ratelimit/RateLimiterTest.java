@@ -98,7 +98,9 @@ public class RateLimiterTest extends IntegrationTest {
                 null,
                 Set.of(),
                 rpm,
-                tpm
+                tpm,
+                1_000_000,   // budgetLimitMicros
+                0                           // budgetSpentMicros
         );
     }
 }

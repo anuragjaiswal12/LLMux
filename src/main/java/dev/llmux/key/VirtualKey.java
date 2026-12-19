@@ -10,7 +10,9 @@ public record VirtualKey(
         OffsetDateTime expiresAt,
         Set<String> allowedModels,
         int rpmLimit,
-        int tpmLimit
+        int tpmLimit,
+        long budgetLimitMicros,
+        long budgetSpentMicros
 ) {
     public boolean isExpired() {
         return expiresAt != null && !expiresAt.isAfter(OffsetDateTime.now());

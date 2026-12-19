@@ -78,7 +78,19 @@ public class ChatAuthTest {
 
     @Test
     void revokedKeyIs401() throws Exception{
-        givenKey(new VirtualKey(1, 1, false, null, Set.of(), 100, 100_000));
+        givenKey(
+                new VirtualKey(
+                        1,
+                        1,
+                        false,
+                        null,
+                        Set.of(),
+                        100,
+                        100_000,
+                        1_000_000,
+                        0
+                )
+        );
         callWithKey()
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error.message").value("This API key has been revoked"));
@@ -86,7 +98,19 @@ public class ChatAuthTest {
 
     @Test
     void expiredKeyIs401() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, OffsetDateTime.now().minusHours(1), Set.of(), 100, 100_000));
+        givenKey(
+                new VirtualKey(
+                        1,
+                        1,
+                        true,
+                        OffsetDateTime.now().minusHours(1),
+                        Set.of(),
+                        100,
+                        100_000,
+                        1_000_000,
+                        0
+                )
+        );
         callWithKey()
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error.message").value("This API key has expired"));
@@ -94,7 +118,19 @@ public class ChatAuthTest {
 
     @Test
     void modelOutsideAllowlistIs403() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, null, Set.of("qwen2.5:0.5b"), 100, 100_000));
+        givenKey(
+                new VirtualKey(
+                        1,
+                        1,
+                        true,
+                        null,
+                        Set.of("qwen2.5:0.5b"),
+                        100,
+                        100_000,
+                        1_000_000,
+                        0
+                )
+        );
         callWithKey()
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.error.type").value("model_not_allowed"));
@@ -103,7 +139,19 @@ public class ChatAuthTest {
 
     @Test
     void validKeyReachesProvider() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, null, Set.of(), 100, 100_000));
+        givenKey(
+                new VirtualKey(
+                        1,
+                        1,
+                        true,
+                        null,
+                        Set.of(),
+                        100,
+                        100_000,
+                        1_000_000,
+                        0
+                )
+        );
         LlmProvider llmProvider = mock(LlmProvider.class);
         when(llmProvider.chat(any()))
                 .thenReturn(
@@ -146,7 +194,19 @@ public class ChatAuthTest {
 
     @Test
     void zeroMaxTokensIs400() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, null, Set.of(), 100, 100_000));
+        givenKey(
+                new VirtualKey(
+                        1,
+                        1,
+                        true,
+                        null,
+                        Set.of(),
+                        100,
+                        100_000,
+                        1_000_000,
+                        0
+                )
+        );
         mvc.perform(
                 post("/v1/chat/completions")
                         .header("Authorization", "Bearer " + RAW_KEY)
@@ -172,7 +232,9 @@ public class ChatAuthTest {
                 null,
                 Set.of(),
                 100,
-                100_000
+                100_000,
+                1_000_000,
+                0
         ));
         when(modelRegistry.routes("llama3.2:1b"))
                 .thenReturn(
