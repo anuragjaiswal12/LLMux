@@ -43,7 +43,7 @@ public class RateLimiter {
 
         List<?> result = redisTemplate.execute(
                 SCRIPT,
-                List.of("rl:{" + virtualKey.id() + "}"),
+                List.of(key(virtualKey.id())),
                 String.valueOf(virtualKey.rpmLimit()),
                 String.valueOf(virtualKey.tpmLimit()),
                 String.valueOf(estimatedTokens),
@@ -84,5 +84,9 @@ public class RateLimiter {
                 "Rate limit reached: " + limit,
                 headers
         );
+    }
+
+    public static String key(long keyId){
+        return "rl:{" + keyId + "}";
     }
 }

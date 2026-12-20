@@ -4,14 +4,14 @@ Self-hosted, OpenAI-compatible LLM gateway in Java 21 and Spring Boot.
 
 Teams call LLMux exactly like the OpenAI API. LLMux forwards each request to an LLM provider and returns the answer in the OpenAI format, so any OpenAI SDK works by changing only `base_url`.
 
-> **Status: in development.** Providers, models and routes live in PostgreSQL and are reloaded every 30 seconds, so routing changes need no restart. Every `/v1` request needs a virtual API key, and each key has its own requests-per-minute and tokens-per-minute limits.
-> Coming next: budget control, streaming, provider fallback and usage tracking.
+> **Status: in development.** Providers, models and routes live in PostgreSQL and are reloaded every 30 seconds, so routing changes need no restart. Every `/v1` request needs a virtual API key, and each key has its own requests-per-minute and tokens-per-minute limits and a spending budget that it cannot go over.
+> Coming next: streaming, provider fallback and usage tracking.
 
 ## Tech stack
 
 - Java 21, Spring Boot 4
 - PostgreSQL with Flyway migrations, accessed through `JdbcClient`
-- Redis for rate-limit counters, updated atomically by a Lua script
+- Redis for rate-limit counters and budgets, updated atomically by Lua scripts
 - Ollama for free local models
 - Docker Compose for local infrastructure, Testcontainers for integration tests
 
@@ -27,7 +27,7 @@ Client ──► LLMux ──► ModelRegistry (in memory) ──► provider ad
 - **Providers** hold connection settings as JSON (`base_url`, ...) and an auth scheme.
 - **Models** are the names clients send, such as `llama3.2:1b`.
 - **Routes** map a model to a provider, with a priority and the provider's own model name.
-- **Pricing** is versioned: a price change is a new row, and history is never overwritten.
+- **Pricing** is versioned: a price change is a new row, and history is never overwritten. Prices are in micro-USD per million tokens (`2500000` = $2.50 per 1M). A model with no price is refused, because its cost can't be budgeted.
 
 Requests never query the database for routing; they read an in-memory snapshot.
 
@@ -55,7 +55,9 @@ Set `LLMUX_KEY_PREFIX` to your own name: `acme` gives keys that start with `sk-a
 
 Each key has two limits, set when the key is created: **requests per minute** (`rpmLimit`) and **tokens per minute** (`tpmLimit`).
 
-Before a request goes to the provider, LLMux estimates how many tokens it can use: the prompt's size plus `max_tokens` (1024 if the request doesn't set it). It then checks and counts both limits in Redis with a single Lua script. Redis runs the script as one atomic step, so parallel requests can't slip past the limit together. The window is one minute, starting at the key's first request.
+Before a request goes to the provider, LLMux estimates how many tokens it can use: the prompt's size plus `max_tokens`. It then checks and counts both limits in Redis with a single Lua script. Redis runs the script as one atomic step, so parallel requests can't slip past the limit together. When the reply arrives, the estimate is replaced with the real token count from the provider's `usage`. The window is one minute, starting at the key's first request.
+
+If a request doesn't set `max_tokens`, LLMux sets it to 1024 and sends that to the provider, so a reply can never be longer than what was counted and budgeted. `max_completion_tokens`, which newer OpenAI SDKs send, is accepted as the same setting.
 
 Every response carries the key's current state, using OpenAI's header names:
 
@@ -69,7 +71,29 @@ x-ratelimit-remaining-tokens: 96880
 - Over either limit → `429 rate_limit_exceeded`, with `Retry-After` set to the seconds until the window resets. The OpenAI SDKs retry 429s and honour this header.
 - A single request whose estimate is bigger than the key's whole TPM limit → `429 request_too_large`, without `Retry-After`, because waiting won't help. Lower `max_tokens` or shorten the prompt.
 
-Tip: the full `max_tokens` counts toward TPM before the reply exists, so set it close to the answer length you expect. A key with a TPM of 10,000 that sends `max_tokens: 4000` can only have two requests in flight per minute.
+Tip: the full `max_tokens` counts toward TPM until the reply arrives, so set it close to the answer length you expect. A key with a TPM of 10,000 that sends `max_tokens: 4000` can only have two requests in flight at once.
+
+## Budgets
+
+Each key has a spending limit (`budgetLimitMicros`, in micro-USD: `5000000` = $5). LLMux guarantees a key can't spend more than that, even with many requests in flight at once. It works in two steps around every provider call:
+
+1. **Reserve.** Before the call, LLMux works out the most the request could cost: every prompt byte counted as a token (a token is always at least one byte) plus the full `max_tokens`, at the model's current price. A Lua script checks `spent + reserved + cost ≤ limit` and holds that amount, all in one atomic step. If it doesn't fit, the request gets `402 insufficient_quota` and never reaches the provider.
+2. **Settle.** After the call, the hold is removed and the real cost, from the provider's `usage`, is added to `spent`. If the call fails, the whole hold is given back. If the provider sends no `usage`, the full hold is charged, because the real cost can't be known.
+
+If the gateway crashes between the two steps, the hold expires after `llmux.reservation-ttl` (5 minutes) and is released on the key's next request.
+
+The budget lives in Redis, in a hash per key:
+
+```bash
+docker compose exec redis redis-cli HGETALL "budget:{2}"   # use the key's id
+# limit 5000000, spent 1234, reserved 0, ...
+```
+
+Things to know:
+
+- **Reservations are worst case.** A request without `max_tokens` reserves for a 1024-token reply, even if the real reply is ten tokens. Near the end of a budget, that means `402` arrives while some money is left over: no request's worst case fits anymore. Setting `max_tokens` close to the reply you expect lets a key use more of its budget.
+- **`402`, not `429`.** OpenAI itself returns `429 insufficient_quota` when credit runs out, and the OpenAI SDKs retry 429s automatically. Retrying can't help when the budget is gone, so LLMux uses `402` and keeps OpenAI's `type`.
+- **Spend isn't saved to PostgreSQL yet.** Until the usage pipeline lands (v0.8), restarting Redis resets every key's spend.
 
 ## Run it locally
 
@@ -113,7 +137,7 @@ curl -s -X POST localhost:8080/api/keys -H "$ADMIN" -H "$JSON" \
 export KEY=sk-llmux-...paste...
 ```
 
-Leave `allowedModels` out to allow every model. `expiresAt` (for example `"2027-01-31T00:00:00Z"`) is optional too.
+`budgetLimitMicros` is in micro-USD: `5000000` is $5. Leave `allowedModels` out to allow every model. `expiresAt` (for example `"2027-01-31T00:00:00Z"`) is optional too.
 
 **4. Send a chat request**
 
@@ -134,7 +158,27 @@ docker compose exec redis redis-cli HGETALL "rl:{2}"   # use the key's id
 docker compose exec redis redis-cli TTL "rl:{2}"       # seconds left; -2 once the window has reset
 ```
 
-**6. Revoke the key**
+**6. See the budget run out**
+
+The `dev` profile gives both models made-up prices ($0.10 per 1M input tokens, $0.20 per 1M output tokens). Create a third key with a tiny budget, `"budgetLimitMicros":220` (as in step 3), set `KEY` to it, and send a few requests:
+
+```bash
+for i in 1 2 3 4 5 6; do
+  curl -s -o /dev/null -w "request $i: %{http_code}\n" localhost:8080/v1/chat/completions \
+    -H "Authorization: Bearer $KEY" -H "$JSON" \
+    -d '{"model":"llama3.2:1b","messages":[{"role":"user","content":"hi"}]}'
+done
+```
+
+The first few return `200`, then `402`. Each request reserves about 207 micros for a possible 1024-token reply but costs only a few, so the `402` arrives while most of the budget is still unspent (see [Budgets](#budgets)). Look at the numbers in Redis:
+
+```bash
+docker compose exec redis redis-cli HGETALL "budget:{3}"   # use the key's id
+```
+
+`reserved` is back to `0`, because every request has settled, and `spent` is the total of the real costs.
+
+**7. Revoke the key**
 
 ```bash
 curl -s -X POST localhost:8080/api/keys/1/revoke -H "$ADMIN"
@@ -142,7 +186,7 @@ curl -s -X POST localhost:8080/api/keys/1/revoke -H "$ADMIN"
 
 Use the key's `id` from the create response. The next request with that key returns `401`.
 
-**7. Use the OpenAI Python SDK**
+**8. Use the OpenAI Python SDK**
 
 ```bash
 python -m venv .venv
@@ -158,7 +202,7 @@ The only change from calling OpenAI directly:
 client = OpenAI(base_url="http://localhost:8080/v1", api_key="sk-llmux-...")
 ```
 
-**8. Change routing without a restart**
+**9. Change routing without a restart**
 
 ```bash
 docker compose exec postgres psql -U llmux -d llmux \
@@ -183,7 +227,7 @@ Avoid `docker compose down -v`: it also deletes the `ollama-data` volume and the
 ./mvnw clean test
 ```
 
-Docker must be running, but the Compose stack doesn't need to be: Testcontainers starts its own PostgreSQL 17 and Redis 7.4 for the test run. The suite includes a concurrency test that sends 50 requests at the same moment through a key limited to 10 per minute and checks that exactly 10 get through.
+Docker must be running, but the Compose stack doesn't need to be: Testcontainers starts its own PostgreSQL 17 and Redis 7.4 for the test run. The suite includes a concurrency test that sends 50 requests at the same moment through a key limited to 10 per minute and checks that exactly 10 get through, and budget tests against a real Redis: reserving, `402`, settling, releasing, and expired reservations being released only once.
 
 ## API
 
@@ -207,16 +251,19 @@ Errors use OpenAI's error shape, so OpenAI SDKs raise proper exceptions:
 | 400 | `invalid_request_error` | The request body failed validation (for example, `max_tokens` below 1) |
 | 401 | `invalid_api_key` | Missing, unknown, revoked or expired virtual key |
 | 401 | `invalid_admin_key` | Missing or wrong admin key on `/api` |
+| 402 | `insufficient_quota` | The key's budget can't cover this request's worst-case cost |
 | 403 | `model_not_allowed` | The key's allowlist doesn't include the model |
 | 429 | `rate_limit_exceeded` | The key is over its RPM or TPM limit; `Retry-After` says when to retry |
 | 429 | `request_too_large` | The request alone needs more tokens than the key's TPM limit |
+| 500 | `pricing_not_configured` | The model's provider has no price yet; an admin must add one |
 
 ## Roadmap
 
 - [x] v0.1: OpenAI-compatible proxy to Ollama
 - [x] v0.2: Virtual API keys and database-driven routing
 - [x] v0.3: Per-key RPM/TPM rate limits (Redis + Lua)
-- [ ] v0.5: Reserve-and-settle budget engine
+- [x] v0.4: Reserve-and-settle budget engine (Redis + Lua)
+- [ ] v0.5: Budget proven under 100 parallel requests, limits editable through the API
 - [ ] v0.7: SSE streaming and multi-provider fallback with circuit breakers
 - [ ] v0.8: Kafka usage pipeline into PostgreSQL
 - [ ] v1.0: Docker image, load test results

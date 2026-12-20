@@ -1,7 +1,11 @@
 package dev.llmux.api;
 
 import dev.llmux.api.dto.ChatResponse;
+import dev.llmux.api.dto.Usage;
 import dev.llmux.api.error.GatewayException;
+import dev.llmux.budget.BudgetService;
+import dev.llmux.budget.CostCalculator;
+import dev.llmux.budget.Reservation;
 import dev.llmux.chat.ChatService;
 import dev.llmux.key.VirtualKey;
 import dev.llmux.key.VirtualKeyService;
@@ -10,6 +14,7 @@ import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
+import dev.llmux.routing.Price;
 import dev.llmux.routing.Route;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -32,7 +37,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@Import({ChatService.class, TokenEstimator.class})      // the real service, so the allowlist check is tested too, real estimator: plain logic
+@Import({ChatService.class, TokenEstimator.class, CostCalculator.class})      // the real service, so the allowlist check is tested too, real estimator: plain logic
 @WebMvcTest(ChatController.class)
 public class ChatAuthTest {
 
@@ -40,6 +45,8 @@ public class ChatAuthTest {
     private static final String BODY = """
             {"model": "llama3.2:1b", "messages": [{"role": "user", "content": "hi"}]}
             """;
+    private static final Price PRICE = new Price(100_000, 200_000);
+    private static final Reservation RESERVATION = new Reservation(1, "r-1", 500);
 
     @Autowired
     MockMvc mvc;
@@ -52,6 +59,9 @@ public class ChatAuthTest {
 
     @MockitoBean
     ModelRegistry modelRegistry;
+
+    @MockitoBean
+    BudgetService budgetService;    // needs Redis, so mock it
 
     @Test
     void missingKeyIs401() throws Exception{
@@ -78,7 +88,19 @@ public class ChatAuthTest {
 
     @Test
     void revokedKeyIs401() throws Exception{
-        givenKey(new VirtualKey(1, 1, false, null, Set.of(), 100, 100_000));
+        givenKey(
+                new VirtualKey(
+                        1,
+                        1,
+                        false,
+                        null,
+                        Set.of(),
+                        100,
+                        100_000,
+                        1_000_000,
+                        0
+                )
+        );
         callWithKey()
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error.message").value("This API key has been revoked"));
@@ -86,7 +108,19 @@ public class ChatAuthTest {
 
     @Test
     void expiredKeyIs401() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, OffsetDateTime.now().minusHours(1), Set.of(), 100, 100_000));
+        givenKey(
+                new VirtualKey(
+                        1,
+                        1,
+                        true,
+                        OffsetDateTime.now().minusHours(1),
+                        Set.of(),
+                        100,
+                        100_000,
+                        1_000_000,
+                        0
+                )
+        );
         callWithKey()
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.error.message").value("This API key has expired"));
@@ -94,7 +128,19 @@ public class ChatAuthTest {
 
     @Test
     void modelOutsideAllowlistIs403() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, null, Set.of("qwen2.5:0.5b"), 100, 100_000));
+        givenKey(
+                new VirtualKey(
+                        1,
+                        1,
+                        true,
+                        null,
+                        Set.of("qwen2.5:0.5b"),
+                        100,
+                        100_000,
+                        1_000_000,
+                        0
+                )
+        );
         callWithKey()
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.error.type").value("model_not_allowed"));
@@ -103,50 +149,35 @@ public class ChatAuthTest {
 
     @Test
     void validKeyReachesProvider() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, null, Set.of(), 100, 100_000));
-        LlmProvider llmProvider = mock(LlmProvider.class);
-        when(llmProvider.chat(any()))
-                .thenReturn(
-                        new ChatResponse(
-                                "id-1",
-                                "chat.completion",
-                                0L,
-                                "llama3.2:1b",
-                                List.of(),
-                                null
-                        )
-                );
-        when(modelRegistry.routes("llama3.2:1b"))
-                .thenReturn(
-                        List.of(
-                                new Route(
-                                        1,
-                                        "llama3.2:1b",
-                                        1,
-                                        "ollama",
-                                        "llama3.2:1b",
-                                        1,
-                                        llmProvider
-                                )
-                        )
-                );
-        when(rateLimiter.check(any(), anyLong()))
-                .thenReturn(new RateLimitStatus(
-                        100,
-                        100_000,
-                        99,
-                        99_000,
-                        60
-                ));
+        givenKey(activeKey());
+        givenRoute(providerReturning(null));
+        givenRateLimitPasses();
+        when(budgetService.reserve(any(), anyLong())).thenReturn(RESERVATION);
+
         callWithKey()
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.model").value("llama3.2:1b"))
                 .andExpect(header().string("x-ratelimit-remaining-requests", "99"));
+
+        // No usage in the response: charge the whole hold
+        verify(budgetService).settle(RESERVATION, 500, 0);
     }
 
     @Test
     void zeroMaxTokensIs400() throws Exception{
-        givenKey(new VirtualKey(1, 1, true, null, Set.of(), 100, 100_000));
+        givenKey(
+                new VirtualKey(
+                        1,
+                        1,
+                        true,
+                        null,
+                        Set.of(),
+                        100,
+                        100_000,
+                        1_000_000,
+                        0
+                )
+        );
         mvc.perform(
                 post("/v1/chat/completions")
                         .header("Authorization", "Bearer " + RAW_KEY)
@@ -165,29 +196,8 @@ public class ChatAuthTest {
 
     @Test
     void rateLimitedIs429WithRetryAfter() throws Exception{
-        givenKey(new VirtualKey(
-                1,
-                1,
-                true,
-                null,
-                Set.of(),
-                100,
-                100_000
-        ));
-        when(modelRegistry.routes("llama3.2:1b"))
-                .thenReturn(
-                        List.of(
-                                new Route(
-                                        1,
-                                        "llama3.2:1b",
-                                        1,
-                                        "ollama",
-                                        "llama3.2:1b",
-                                        1,
-                                        mock(LlmProvider.class)
-                                )
-                        )
-                );
+        givenKey(activeKey());
+        givenRoute(mock(LlmProvider.class));
 
         HttpHeaders headers = new HttpHeaders();
         headers.set(HttpHeaders.RETRY_AFTER, "42");
@@ -204,6 +214,86 @@ public class ChatAuthTest {
                 .andExpect(jsonPath("$.error.type").value("rate_limit_exceeded"));
     }
 
+    @Test
+    void settlesTheRealCostFromUsage() throws Exception{
+        givenKey(activeKey());
+        givenRoute(providerReturning(new Usage(10, 5, 15)));
+        givenRateLimitPasses();
+        when(budgetService.reserve(any(), anyLong())).thenReturn(RESERVATION);
+
+        callWithKey().andExpect(status().isOk());
+
+        // 10 × 100,000 + 5 × 200,000 = 2,000,000 → 2 micros. BudgetServiceTest covers the TPM correction.
+        verify(budgetService).settle(eq(RESERVATION), eq(2L), anyLong());
+    }
+
+    @Test
+    void providerFailureReleasesTheReservation() throws Exception{
+        // A GatewayException so MockMvc gets a response; real RestClient errors are plain
+        // RuntimeExceptions, which the same catch handles
+        LlmProvider failing = mock(LlmProvider.class);
+        when(failing.chat(any()))
+                .thenThrow(new GatewayException(
+                        HttpStatus.BAD_GATEWAY,
+                        "provider_error",
+                        "Provider is down"
+                ));
+        givenKey(activeKey());
+        givenRoute(failing);
+        givenRateLimitPasses();
+        when(budgetService.reserve(any(), anyLong())).thenReturn(RESERVATION);
+
+        callWithKey().andExpect(status().isBadGateway());
+
+        verify(budgetService).release(RESERVATION);
+        verify(budgetService, never()).settle(any(), anyLong(), anyLong());
+    }
+
+    @Test
+    void outOfBudgetIs402AndTheProviderIsNeverCalled() throws Exception{
+        LlmProvider provider = mock(LlmProvider.class);
+        givenKey(activeKey());
+        givenRoute(provider);
+        givenRateLimitPasses();
+        when(budgetService.reserve(any(), anyLong()))
+                .thenThrow(new GatewayException(
+                        HttpStatus.PAYMENT_REQUIRED,
+                        "insufficient_quota",
+                        "Budget used up"
+                ));
+
+        callWithKey()
+                .andExpect(status().isPaymentRequired())
+                .andExpect(jsonPath("$.error.type").value("insufficient_quota"));
+
+        verifyNoInteractions(provider);
+    }
+
+    @Test
+    void missingPriceIs500AndNothingIsCountedOrReserved() throws Exception{
+        givenKey(activeKey());
+        when(modelRegistry.routes("llama3.2:1b"))
+                .thenReturn(
+                        List.of(
+                                new Route(
+                                        1,
+                                        "llama3.2:1b",
+                                        1,
+                                        "ollama",
+                                        "llama3.2:1b",
+                                        1,
+                                        mock(LlmProvider.class)
+                                )
+                        )
+                );
+        // No currentPrice stub: a Mockito mock returns Optional.empty() for Optional methods
+
+        callWithKey()
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.error.type").value("pricing_not_configured"));
+        verifyNoInteractions(rateLimiter, budgetService);
+    }
+
     private void givenKey(VirtualKey virtualKey){
         when(virtualKeyService.findByRawKey(RAW_KEY)).thenReturn(Optional.of(virtualKey));
     }
@@ -215,5 +305,61 @@ public class ChatAuthTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(BODY)
         );
+    }
+
+    private static VirtualKey activeKey(){
+        return new VirtualKey(
+                1,
+                1,
+                true,
+                null,
+                Set.of(),
+                100,
+                100_000,
+                1_000_000,
+                0
+        );
+    }
+
+    private void givenRoute(LlmProvider provider){
+        when(modelRegistry.routes("llama3.2:1b"))
+                .thenReturn(List.of(
+                        new Route(
+                                1,
+                                "llama3.2:1b",
+                                1,
+                                "ollama",
+                                "llama3.2:1b",
+                                1,
+                                provider
+                        )
+                ));
+        when(modelRegistry.currentPrice(1,1))
+                .thenReturn(Optional.of(PRICE));
+    }
+
+    private void givenRateLimitPasses(){
+        when(rateLimiter.check(any(), anyLong()))
+                .thenReturn(new RateLimitStatus(
+                        100,
+                        100_000,
+                        99,
+                        99_000,
+                        60
+                ));
+    }
+
+    private static LlmProvider providerReturning(Usage usage){
+        LlmProvider provider = mock(LlmProvider.class);
+        when(provider.chat(any()))
+                .thenReturn(new ChatResponse(
+                        "id-1",
+                        "chat.completion",
+                        0L,
+                        "llama3.2:1b",
+                        List.of(),
+                        usage
+                ));
+        return provider;
     }
 }

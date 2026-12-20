@@ -34,7 +34,9 @@ public class RateLimiterConcurrencyTest extends IntegrationTest {
                 null,
                 Set.of(),
                 RPM_LIMIT,
-                1_000_000
+                1_000_000,
+                1_000_000,  // budgetLimitMicros
+                0                           // budgetSpentMicros
         );
 
 

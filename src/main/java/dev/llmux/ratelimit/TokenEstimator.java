@@ -19,7 +19,7 @@ public class TokenEstimator {
     // use 3–5; 8 leaves room, so promptUpperBound() is still a true upper bound.
     static final int TOKENS_PER_MESSAGE = 8;
     static final int REPLY_PRIMING_TOKENS = 8;
-    static final int DEFAULT_MAX_TOKENS = 1024;  // Sprint 4 sends this upstream
+    public static final int DEFAULT_MAX_TOKENS = 1024;  // sent upstream by ChatService
 
     /** For the TPM limit: a typical prompt size plus the longest possible reply. */
     public long estimate(ChatRequest request) {

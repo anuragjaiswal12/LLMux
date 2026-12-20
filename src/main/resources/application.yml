@@ -34,3 +34,5 @@ llmux:
   admin-key: ${LLMUX_ADMIN_KEY:}
   registry-reload: 30s
   key-prefix: ${LLMUX_KEY_PREFIX:llmux}
+  # Longer than the provider read timeout (120 s), so a slow call's hold is never released early
+  reservation-ttl: 5m

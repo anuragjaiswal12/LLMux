@@ -187,3 +187,108 @@
   before the concurrent one, so a concurrent failure can only mean a race. Test Lua scripts with
   `redis-cli EVAL` before running the Maven suite: a second per try instead of half a minute.
 - **Time:** planned 9.5 h; actual 5 h.
+
+## Sprint 4 (v0.4) — Budget engine core
+- **Shipped:**
+    - `CostCalculator`: tokens → micro-USD from the current `pricing` row. Rounded once, at the
+      end, and always up, so a request is never charged less than it cost. `multiplyExact` and
+      `addExact`, so an overflow throws instead of wrapping to a negative cost (a negative
+      reservation would have added money to the budget). Plain unit tests, no Spring.
+    - The default `max_tokens` (1024) is now sent upstream. Before, a request without it reserved
+      for 1024 tokens but let the provider write as long a reply as it liked, so the reservation
+      wasn't a real upper bound. The default is applied once, as the first line of
+      `ChatService.chat()`, so the TPM estimate, the reservation and the upstream call all use the
+      same number.
+    - `max_completion_tokens` (what newer OpenAI SDKs send) is accepted as an alias of
+      `max_tokens`. `ignoreUnknown = true` had been dropping it silently, so a client's own lower
+      limit was lost.
+    - `VirtualKey` carries `budgetLimitMicros` and `budgetSpentMicros` from PostgreSQL.
+    - `reserve.lua` on `budget:{keyId}` (hash: `limit`, `spent`, `reserved`, and `r:<id>` per open
+      reservation) and `budget:{keyId}:expiry` (sorted set scored by expiry time). In one atomic
+      step it loads the budget with `HSETNX` on first use, releases expired reservations, checks
+      `spent + reserved + cost ≤ limit`, and records the hold. Not enough budget → 402
+      `insufficient_quota`.
+    - `settle.lua`: removes the hold if it's still open, adds the real cost to `spent`, and
+      corrects the TPM counter from the estimate to real usage. This closes the Sprint 3 gap where
+      a request with `max_tokens` 1024 that used 40 tokens blocked 984 tokens for the whole minute.
+    - `ChatService`: allowlist → route → price → rate limit → reserve → call → settle. A failed
+      call releases its hold; a response with no `usage` is charged the full reservation; a model
+      with no price fails with 500 `pricing_not_configured`.
+    - Tests: `CostCalculatorTest` (rounding, overflow, reservation), `ChatRequestTest` (default,
+      alias, the JSON actually sent), `BudgetServiceTest` against real Redis (reserve, 402,
+      database spend loaded once, expired holds released, settle, release, a settle after expiry
+      not releasing twice, TPM correction), and `ChatAuthTest` for the wiring (settle from usage,
+      release on failure, 402 never calls the provider, a missing price counts and reserves nothing).
+- **Broke:**
+    - Committed the first task on `main` instead of a sprint branch. It wasn't pushed, so:
+      `git branch sprint-4` (the branch already had the commit, so my extra cherry-pick came out
+      empty), then `git reset --hard origin/main`.
+      Lesson: create the sprint branch before the first commit; `git branch --show-current`.
+    - `ChatRequestTest` failed although the JSON was right: I had written `isEqualTo` instead of
+      `contains`. AssertJ's "expected: … but was: …" format shows it's an equality check.
+      Lesson: when a test fails, check whether `but was` is what I wanted before touching the code.
+    - Every `IntegrationTest` class failed: Docker Desktop wasn't running after a restart. The first
+      class threw `ExceptionInInitializerError` from the static block that starts the containers;
+      the others only `NoClassDefFoundError`, because the JVM never retries a failed static
+      initializer. Lesson: the first error is the real one.
+    - `reserve.lua` didn't compile: `')' expected (to close '(' at line 27) near 'local'` on line 29.
+      A `)` was missing on line 27, and Lua noticed only at the next statement. After that, it
+      failed at runtime on `spend` instead of `spent`: Redis forbids global variables in scripts,
+      so the typo failed loudly instead of becoming `nil`.
+      Lesson: `redis-cli SCRIPT LOAD` checks syntax in a second, but only the tests catch wrong names.
+    - `Variable used in lambda expression should be final or effectively final`: the first line of
+      `chat()` reassigned the `request` parameter, and the new price lookup's `orElseThrow` lambda
+      captured it. Fix: name the parameter `incoming` and declare `request` once. The method can no
+      longer use the request without the default `max_tokens` by mistake.
+    - `NullPointerException: "usage" is null` in the no-usage path: the null check didn't test
+      `usage == null` first. `||` stops at the first `true`, so the order of the checks matters.
+      The test that sends a response without `usage` caught it.
+- **Decisions:**
+    - Money stays in integer micro-USD end to end: exact, and Redis `HINCRBY` only works on integers.
+    - The reservation is a true upper bound: one token per prompt byte (`promptUpperBound()`) plus
+      `max_tokens`. Every token covers at least one byte, and the provider never writes more than
+      `max_tokens`.
+    - `CostCalculator` takes a `Price`, not a model name. In Sprint 7 the reservation uses the most
+      expensive route's price and settle uses the answering provider's, and the calculator doesn't
+      change.
+    - `HSETNX` at the top of `reserve.lua`, not two calls from Java: between two separate calls, a
+      reserve could see `limit` but no `spent` and treat the spend as 0. It also saves two round
+      trips per request.
+    - `HSETNX`, not `HSET`: until Sprint 8 nothing writes spend back to PostgreSQL, so the
+      database's value is stale. Redis keeps the true spend; the database is read once, on first load.
+    - One hold per reservation id instead of a single `reserved` total: settle has to remove exactly
+      this request's amount, and the expiry cleanup has to know how much each dead hold was.
+    - Expiry uses Redis `TIME`, so every gateway instance agrees on "now". Expired holds are removed
+      with `ZREMRANGEBYSCORE` rather than `ZREM` with every id, which could overflow Lua's stack.
+    - `{keyId}` hash tags on `budget:{id}`, `budget:{id}:expiry` and `rl:{id}`: one script may only
+      touch keys in one Redis Cluster slot.
+    - Reservation TTL of 5 minutes, longer than the 120 s provider read timeout, so a slow but
+      healthy call's hold is never released early for someone else to spend.
+    - settle releases a hold only if it's still there: after an expiry, subtracting it again would
+      make `reserved` negative and let the key overspend. It always charges the real cost, even after
+      an expiry, and never caps it: the provider was paid either way.
+    - The TPM correction runs only if the window still exists (`HINCRBY` on a missing key would
+      create a counter with no expiry) and never goes below 0.
+    - 402 instead of OpenAI's 429 for an empty budget: the OpenAI SDK retries 429s automatically,
+      which is pointless when the money has run out. The `type` stays `insufficient_quota`.
+    - The price is looked up before the rate limit, so a model that can never succeed doesn't use up
+      the key's RPM. A missing price fails closed; treating it as free would make that model
+      unlimited for every key.
+    - `try/catch` around the provider call (release on failure, settle on success) instead of
+      `finally` with a flag.
+    - Still no Lombok: records cover the data classes, constructor injection is a few lines, and
+      Lombok changes javac internals, which can break on JDK upgrades and hides code from the debugger.
+    - Known gaps: a Redis restart reloads spend from PostgreSQL, which is still 0, so every key gets
+      its budget back until Sprint 8's consumer writes spend to `budget_spent_micros`. A settle that
+      fails after a successful call (a Redis blip) leaves that call uncharged once the hold expires.
+      A read timeout after the provider has generated releases the hold, but the provider may still
+      bill. The worst-case reservation makes the last part of a budget unusable: a request without
+      `max_tokens` reserves about 207 micros at the dev prices while costing about 5. A request
+      rejected with 402 has already been counted by the rate limiter. `HSETNX` never updates a
+      changed limit (Sprint 5's `PUT` writes both stores). Only the priority-1 route is priced until
+      Sprint 7.
+- **Differently:** create the sprint branch before writing code. Run `SCRIPT LOAD` after every Lua
+  edit, and read new Lua slowly, since nothing checks names before runtime. Before fixing code for
+  a failing test, read `but was` and the first stack trace's last `Caused by:`. Start Docker
+  Desktop at login.
+- **Time:** planned 10 h; actual 6 h.
