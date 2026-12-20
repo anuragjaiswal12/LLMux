@@ -2,13 +2,20 @@ package dev.llmux.chat;
 
 import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.api.dto.ChatResponse;
+import dev.llmux.api.dto.Usage;
 import dev.llmux.api.error.GatewayException;
+import dev.llmux.budget.BudgetService;
+import dev.llmux.budget.CostCalculator;
+import dev.llmux.budget.Reservation;
 import dev.llmux.key.VirtualKey;
 import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
+import dev.llmux.routing.Price;
 import dev.llmux.routing.Route;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
@@ -17,20 +24,32 @@ import java.util.List;
 @Service
 public class ChatService {
 
+    private static final Logger log = LoggerFactory.getLogger(ChatService.class);
+
     private final ModelRegistry registry;
     private final TokenEstimator tokenEstimator;
     private final RateLimiter rateLimiter;
+    private final CostCalculator costCalculator;
+    private final BudgetService budgetService;
 
-    public ChatService(ModelRegistry registry, TokenEstimator tokenEstimator, RateLimiter rateLimiter){
+    public ChatService(
+            ModelRegistry registry,
+            TokenEstimator tokenEstimator,
+            RateLimiter rateLimiter,
+            CostCalculator costCalculator,
+            BudgetService budgetService
+    ){
         this.registry = registry;
         this.tokenEstimator = tokenEstimator;
         this.rateLimiter = rateLimiter;
+        this.costCalculator = costCalculator;
+        this.budgetService = budgetService;
     }
 
-    public ChatResult chat(VirtualKey virtualKey, ChatRequest request){
-        // One max_tokens for the TPM estimate, the budget reservation and the upstream call,
-        // so the reply can never be longer than what was reserved
-        request = request.withDefaultMaxTokens(TokenEstimator.DEFAULT_MAX_TOKENS);
+    public ChatResult chat(VirtualKey virtualKey, ChatRequest incoming){
+        // One max_tokens for the TPM estimate, the budget reservation and the upstream call
+        ChatRequest request = incoming.withDefaultMaxTokens(TokenEstimator.DEFAULT_MAX_TOKENS);
+
         if(!virtualKey.allows(request.model())){
             throw new GatewayException(
                     HttpStatus.FORBIDDEN,
@@ -47,11 +66,47 @@ public class ChatService {
             );
         }
 
-        RateLimitStatus rateLimits = this.rateLimiter.check(virtualKey, tokenEstimator.estimate(request));
-
         Route route = routes.getFirst();
+        // No price means no way to know the cost, so the request can't be budgeted: fail closed
+        Price price = registry.currentPrice(route.providerId(), route.modelId())
+                .orElseThrow(() -> new GatewayException(
+                        HttpStatus.INTERNAL_SERVER_ERROR,
+                        "pricing_not_configured",
+                        "The model '" + request.model() + "' has no price for provider '"
+                        + route.providerCode() + "'. Ask an admin to add one."
+                ));
 
-        ChatResponse response = route.provider().chat(request.withModel(route.providerModelName()));
+        long estimatedTokens = tokenEstimator.estimate(request);
+        RateLimitStatus rateLimits = rateLimiter.check(virtualKey, tokenEstimator.estimate(request));
+        Reservation reservation = budgetService.reserve(virtualKey, costCalculator.reservationCost(price, request));
+
+
+        ChatResponse response;
+        try{
+            response = route.provider().chat(request.withModel(route.providerModelName()));
+        } catch (RuntimeException ex){
+            // No usage to charge: give the whole hold back, then let the error reach the client
+            budgetService.release(reservation);
+            throw ex;
+        }
+
+        settle(reservation, price, response.usage(), estimatedTokens);
         return new ChatResult(response.withModel(request.model()), rateLimits);
+    }
+
+    private void settle(Reservation reservation, Price price, Usage usage, long estimatedTokens){
+        if(usage == null || usage.promptTokens() == null || usage.completionTokens() == null){
+            // The real cost is unknown: charge the worst case we reserved, never less
+            log.warn("Provider response has no usage; charging the full reservation {}", reservation.id());
+            budgetService.settle(reservation, reservation.amountMicros(), 0);
+            return;   // ← don't fall through to the lines that read usage
+        }
+
+        long promptTokens = usage.promptTokens();
+        long completionTokens = usage.completionTokens();
+
+        long actualCost = costCalculator.cost(price, promptTokens, completionTokens);
+        long tokenCorrection = promptTokens + completionTokens - estimatedTokens;
+        budgetService.settle(reservation, actualCost, tokenCorrection);
     }
 }
