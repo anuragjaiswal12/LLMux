@@ -2,6 +2,9 @@ package dev.llmux.budget;
 
 import dev.llmux.api.error.GatewayException;
 import dev.llmux.key.VirtualKey;
+import dev.llmux.ratelimit.RateLimiter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -19,6 +22,11 @@ public class BudgetService {
     @SuppressWarnings("rawtypes")
     private static final RedisScript<List> RESERVE =
             RedisScript.of(new ClassPathResource("scripts/reserve.lua"), List.class);
+
+    private static final RedisScript<Long> SETTLE =
+            RedisScript.of(new ClassPathResource("scripts/settle.lua"), Long.class);
+
+    private static final Logger log = LoggerFactory.getLogger(BudgetService.class);
 
     private final StringRedisTemplate redisTemplate;
     private final Duration reservationTtl;
@@ -55,6 +63,34 @@ public class BudgetService {
             );
         }
         return new Reservation(virtualKey.id(), id, costMicros);
+    }
+
+    /** Releases the hold, charges what the call really cost, and corrects the TPM counter. */
+    public void settle(Reservation reservation, long actualMicros, long tokenCorrection){
+        Long stillHeld = redisTemplate.execute(
+                SETTLE,
+                List.of(
+                        budgetKey(reservation.keyId()),
+                        expiryKey(reservation.keyId()),
+                        RateLimiter.key(reservation.keyId())
+                ),
+                reservation.id(),
+                String.valueOf(actualMicros),
+                String.valueOf(tokenCorrection)
+        );
+        if(stillHeld == 0){
+            // The call took longer than the TTL: for a while, someone else could spend this money
+            log.warn(
+                    "Reservation {} for key {} expired before settle; llmux.reservation-ttl may be too short",
+                    reservation.id(),
+                    reservation.keyId()
+            );
+        }
+    }
+
+    /** The call failed: give the whole hold back and charge nothing. */
+    public void release(Reservation reservation){
+        settle(reservation, 0, 0);
     }
 
     static String budgetKey(long keyId) {
