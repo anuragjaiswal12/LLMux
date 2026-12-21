@@ -77,7 +77,7 @@ public class ChatService {
                 ));
 
         long estimatedTokens = tokenEstimator.estimate(request);
-        RateLimitStatus rateLimits = rateLimiter.check(virtualKey, tokenEstimator.estimate(request));
+        RateLimitStatus rateLimits = rateLimiter.check(virtualKey, estimatedTokens);
         Reservation reservation = budgetService.reserve(virtualKey, costCalculator.reservationCost(price, request));
 
 
