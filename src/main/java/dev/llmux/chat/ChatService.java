@@ -90,16 +90,15 @@ public class ChatService {
             throw ex;
         }
 
-        settle(reservation, price, response.usage(), estimatedTokens);
-        return new ChatResult(response.withModel(request.model()), rateLimits);
+        long budgetRemaining = settle(reservation, price, response.usage(), estimatedTokens);
+        return new ChatResult(response.withModel(request.model()), rateLimits, budgetRemaining);
     }
 
-    private void settle(Reservation reservation, Price price, Usage usage, long estimatedTokens){
+    private long settle(Reservation reservation, Price price, Usage usage, long estimatedTokens){
         if(usage == null || usage.promptTokens() == null || usage.completionTokens() == null){
             // The real cost is unknown: charge the worst case we reserved, never less
             log.warn("Provider response has no usage; charging the full reservation {}", reservation.id());
-            budgetService.settle(reservation, reservation.amountMicros(), 0);
-            return;   // ← don't fall through to the lines that read usage
+            return budgetService.settle(reservation, reservation.amountMicros(), 0);
         }
 
         long promptTokens = usage.promptTokens();
@@ -107,6 +106,6 @@ public class ChatService {
 
         long actualCost = costCalculator.cost(price, promptTokens, completionTokens);
         long tokenCorrection = promptTokens + completionTokens - estimatedTokens;
-        budgetService.settle(reservation, actualCost, tokenCorrection);
+        return budgetService.settle(reservation, actualCost, tokenCorrection);
     }
 }

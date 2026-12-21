@@ -71,6 +71,7 @@ public class ChatAuthTest {
                         .content(BODY)
         )
                 .andExpect(status().isUnauthorized())
+                .andExpect(header().exists("x-request-id"))
                 .andExpect(jsonPath("$.error.type").value("invalid_api_key"));
         verifyNoInteractions(virtualKeyService);
     }
@@ -153,11 +154,14 @@ public class ChatAuthTest {
         givenRoute(providerReturning(null));
         givenRateLimitPasses();
         when(budgetService.reserve(any(), anyLong())).thenReturn(RESERVATION);
+        when(budgetService.settle(any(), anyLong(), anyLong())).thenReturn(12_345L);
 
         callWithKey()
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.model").value("llama3.2:1b"))
-                .andExpect(header().string("x-ratelimit-remaining-requests", "99"));
+                .andExpect(header().string("x-ratelimit-remaining-requests", "99"))
+                .andExpect(header().string("x-llmux-budget-remaining", "12345"))
+                .andExpect(header().exists("x-request-id"));
 
         // No usage in the response: charge the whole hold
         verify(budgetService).settle(RESERVATION, 500, 0);

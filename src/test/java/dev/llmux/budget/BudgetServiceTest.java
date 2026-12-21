@@ -55,6 +55,7 @@ public class BudgetServiceTest extends IntegrationTest {
                 .isInstanceOfSatisfying(GatewayException.class, ex -> {
                     assertThat(ex.status()).isEqualTo(HttpStatus.PAYMENT_REQUIRED);
                     assertThat(ex.type()).isEqualTo("insufficient_quota");
+                    assertThat(ex.headers().getFirst(BudgetService.REMAINING_HEADER)).isEqualTo("400");  // 1000 - 600 held
                 });
 
         // The rejected request reserved nothing, so a smaller one still fits: 600 + 400 ≤ 1000
@@ -89,7 +90,8 @@ public class BudgetServiceTest extends IntegrationTest {
         VirtualKey virtualKey = key(1_000, 0);
         Reservation reservation = budgetService.reserve(virtualKey, 600);
 
-        budgetService.settle(reservation, 250, 0);
+        long remaining = budgetService.settle(reservation, 250, 0);
+        assertThat(remaining).isEqualTo(750);    // 1000 - 250 spent - 0 reserved
 
         Map<Object, Object> budget = redisTemplate
                 .opsForHash()

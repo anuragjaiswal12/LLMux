@@ -4,6 +4,7 @@ import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.api.dto.ChatResponse;
 import dev.llmux.api.error.GatewayException;
 import dev.llmux.auth.ApiKeyAuthFilter;
+import dev.llmux.budget.BudgetService;
 import dev.llmux.chat.ChatResult;
 import dev.llmux.chat.ChatService;
 import dev.llmux.key.VirtualKey;
@@ -38,6 +39,7 @@ public class ChatController {
         return ResponseEntity
                 .ok()
                 .headers(result.rateLimitStatus().toHeaders())
+                .header(BudgetService.REMAINING_HEADER, String.valueOf(result.budgetRemainingMicros()))
                 .body(result.response());
     }
 }
