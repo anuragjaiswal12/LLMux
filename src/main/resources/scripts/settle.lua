@@ -7,7 +7,9 @@
 -- ARGV[2]  actual cost (micro-USD), 0 when the call failed
 -- ARGV[3]  token correction: real tokens - estimated tokens (usually negative)
 --
--- Returns 1 if the reservation was still open, 0 if reserve.lua had already released it as expired
+-- Returns {stillHeld, remaining}
+--   stillHeld: 1 if the reservation was still open, 0 if reserve.lua had already released it as expired
+--   remaining: limit - spent - reserved after this settle (other requests' holds count as used)
 
 local budget = KEYS[1]
 local expiry = KEYS[2]
@@ -40,7 +42,14 @@ if tokenCorrection ~= 0 and redis.call('EXISTS', rateLimit) == 1 then
     end
 end
 
+-- 4. What's left, for the x-llmux-budget-remaining header.
+--    'or 0': if Redis lost the hash mid-call, HGET returns false, and arithmetic on nil would fail
+local limit = tonumber(redis.call('HGET', budget, 'limit') or 0)
+local spent = tonumber(redis.call('HGET', budget, 'spent') or 0)
+local reserved = tonumber(redis.call('HGET', budget, 'reserved') or 0)
+local remaining = limit - spent - reserved
+
 if held then
-    return 1
+    return {1, remaining}
 end
-return 0
+return {0, remaining}

@@ -1,7 +1,9 @@
 package dev.llmux.key;
 
 import dev.llmux.api.admin.CreateKeyRequest;
+import dev.llmux.api.admin.UpdateKeyRequest;
 import dev.llmux.api.error.GatewayException;
+import dev.llmux.budget.BudgetService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -22,6 +24,7 @@ public class VirtualKeyService {
     private static final int DISPLAY_EXTRA_CHARS = 4;
 
     private final JdbcClient jdbc;
+    private final BudgetService budgetService;
     private final String keyPrefix;
 
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -37,7 +40,7 @@ public class VirtualKeyService {
             long budgetSpentMicros
     ){}
 
-    public VirtualKeyService(JdbcClient jdbc, @Value("${llmux.key-prefix}") String keyPrefix){
+    public VirtualKeyService(JdbcClient jdbc, BudgetService budgetService, @Value("${llmux.key-prefix}") String keyPrefix){
         if(!keyPrefix.matches("[A-Za-z0-9_]{1,12}")){
             throw new IllegalStateException("llmux.key-prefix must be 1-12 characters of A-Z, a-z, 0-9 or _, got '" + keyPrefix + "'");
         }
@@ -45,6 +48,7 @@ public class VirtualKeyService {
             throw new IllegalStateException("llmux.key-prefix must not start with sk- or pk-");
         }
         this.jdbc = jdbc;
+        this.budgetService = budgetService;
         this.keyPrefix = "sk-" + keyPrefix + "-";
     }
 
@@ -145,6 +149,30 @@ public class VirtualKeyService {
                     "No key with id " + keyId
             );
         }
+    }
+
+    /** PostgreSQL first (the source of truth), then Redis. Not @Transactional: Redis can't take part. */
+    public void updateLimits(long keyId, UpdateKeyRequest request){
+        int updated = jdbc.sql("""
+                UPDATE virtual_keys
+                SET budget_limit_micros = :budget, rpm_limit = :rpm, tpm_limit = :tpm
+                WHERE id = :id
+                """)
+                .param("budget", request.budgetLimitMicros())
+                .param("rpm", request.rpmLimit())
+                .param("tpm", request.tpmLimit())
+                .param("id", keyId)
+                .update();
+        if(updated == 0){
+            throw new GatewayException(
+                    HttpStatus.NOT_FOUND,
+                    "key_not_found",
+                    "No key with id " + keyId
+            );
+        }
+        // RPM and TPM need nothing more: every request reads them from PostgreSQL.
+        // The budget limit lives in Redis after the first request, so it changes there too.
+        budgetService.updateLimit(keyId, request.budgetLimitMicros());
     }
 
     private Set<String> allowedModels(long keyId){

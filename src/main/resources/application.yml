@@ -21,6 +21,10 @@ spring:
 server:
   port: 8080
 
+logging:
+  pattern:
+    level: "%5p [%X{requestId:-}]"
+
 management:
   endpoints:
     web:

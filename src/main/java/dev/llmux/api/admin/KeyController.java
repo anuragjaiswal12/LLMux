@@ -27,4 +27,10 @@ public class KeyController {
     public void revoke(@PathVariable long id){
         virtualKeyService.revoke(id);
     }
+
+    @PutMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void update(@PathVariable long id, @Valid @RequestBody UpdateKeyRequest request){
+        virtualKeyService.updateLimits(id, request);
+    }
 }

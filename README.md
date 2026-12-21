@@ -4,7 +4,7 @@ Self-hosted, OpenAI-compatible LLM gateway in Java 21 and Spring Boot.
 
 Teams call LLMux exactly like the OpenAI API. LLMux forwards each request to an LLM provider and returns the answer in the OpenAI format, so any OpenAI SDK works by changing only `base_url`.
 
-> **Status: in development.** Providers, models and routes live in PostgreSQL and are reloaded every 30 seconds, so routing changes need no restart. Every `/v1` request needs a virtual API key, and each key has its own requests-per-minute and tokens-per-minute limits and a spending budget that it cannot go over.
+> **Status: in development.** Providers, models and routes live in PostgreSQL and are reloaded every 30 seconds, so routing changes need no restart. Every `/v1` request needs a virtual API key, and each key has its own requests-per-minute and tokens-per-minute limits and a spending budget that it cannot go over. An admin can change a key's limits through the API, and they apply to its next request.
 > Coming next: streaming, provider fallback and usage tracking.
 
 ## Tech stack
@@ -80,7 +80,13 @@ Each key has a spending limit (`budgetLimitMicros`, in micro-USD: `5000000` = $5
 1. **Reserve.** Before the call, LLMux works out the most the request could cost: every prompt byte counted as a token (a token is always at least one byte) plus the full `max_tokens`, at the model's current price. A Lua script checks `spent + reserved + cost ≤ limit` and holds that amount, all in one atomic step. If it doesn't fit, the request gets `402 insufficient_quota` and never reaches the provider.
 2. **Settle.** After the call, the hold is removed and the real cost, from the provider's `usage`, is added to `spent`. If the call fails, the whole hold is given back. If the provider sends no `usage`, the full hold is charged, because the real cost can't be known.
 
-If the gateway crashes between the two steps, the hold expires after `llmux.reservation-ttl` (5 minutes) and is released on the key's next request.
+If the gateway crashes between the two steps, the hold expires after `llmux.reservation-ttl` (5 minutes) and is released on the key's next request. Until then, that money can't be used.
+
+Every response says how much of the budget is left, in micro-USD, counting other requests still in flight as used. A `402` carries it too:
+
+```
+x-llmux-budget-remaining: 4998766
+```
 
 The budget lives in Redis, in a hash per key:
 
@@ -94,6 +100,18 @@ Things to know:
 - **Reservations are worst case.** A request without `max_tokens` reserves for a 1024-token reply, even if the real reply is ten tokens. Near the end of a budget, that means `402` arrives while some money is left over: no request's worst case fits anymore. Setting `max_tokens` close to the reply you expect lets a key use more of its budget.
 - **`402`, not `429`.** OpenAI itself returns `429 insufficient_quota` when credit runs out, and the OpenAI SDKs retry 429s automatically. Retrying can't help when the budget is gone, so LLMux uses `402` and keeps OpenAI's `type`.
 - **Spend isn't saved to PostgreSQL yet.** Until the usage pipeline lands (v0.8), restarting Redis resets every key's spend.
+- **A call that outlives the TTL can overshoot.** If a provider call takes longer than `llmux.reservation-ttl`, its hold is released and other requests may spend that money; the slow call is still charged when it finishes, because the provider bills it either way. The TTL is set well above the provider timeout (120 s), so this only happens if the gateway stalls.
+
+## Changing a key's limits
+
+`PUT /api/keys/{id}` replaces a key's budget, RPM and TPM. Send all three:
+
+```bash
+curl -s -X PUT localhost:8080/api/keys/3 -H "$ADMIN" -H "$JSON" \
+  -d '{"budgetLimitMicros":10000000,"rpmLimit":60,"tpmLimit":100000}'
+```
+
+The change applies to the key's next request, with no restart. LLMux writes PostgreSQL first, then the budget limit in Redis; if the second step fails, the call returns `500` and sending the same `PUT` again fixes it. A budget below what the key has already spent is allowed: every new request then gets `402`, which freezes the key. Spend itself can't be edited.
 
 ## Run it locally
 
@@ -147,7 +165,7 @@ curl -i http://localhost:8080/v1/chat/completions \
   -d '{"model":"llama3.2:1b","messages":[{"role":"user","content":"Say hi"}],"max_tokens":50}'
 ```
 
-`-i` shows the `x-ratelimit-*` headers. Asking for `qwen2.5:0.5b` with this key returns `403`.
+`-i` shows the `x-ratelimit-*`, `x-llmux-budget-remaining` and `x-request-id` headers. Asking for `qwen2.5:0.5b` with this key returns `403`.
 
 **5. See the rate limit**
 
@@ -177,6 +195,15 @@ docker compose exec redis redis-cli HGETALL "budget:{3}"   # use the key's id
 ```
 
 `reserved` is back to `0`, because every request has settled, and `spent` is the total of the real costs.
+
+Now raise the budget without creating a new key (use the key's id; the request must also send its RPM and TPM):
+
+```bash
+curl -s -X PUT localhost:8080/api/keys/3 -H "$ADMIN" -H "$JSON" \
+  -d '{"budgetLimitMicros":5000000,"rpmLimit":60,"tpmLimit":100000}'
+```
+
+Run the loop again: every request returns `200`, and `HGETALL` shows the new `limit`.
 
 **7. Revoke the key**
 
@@ -227,7 +254,12 @@ Avoid `docker compose down -v`: it also deletes the `ollama-data` volume and the
 ./mvnw clean test
 ```
 
-Docker must be running, but the Compose stack doesn't need to be: Testcontainers starts its own PostgreSQL 17 and Redis 7.4 for the test run. The suite includes a concurrency test that sends 50 requests at the same moment through a key limited to 10 per minute and checks that exactly 10 get through, and budget tests against a real Redis: reserving, `402`, settling, releasing, and expired reservations being released only once.
+Docker must be running, but the Compose stack doesn't need to be: Testcontainers starts its own PostgreSQL 17 and Redis 7.4 for the test run. The suite includes two concurrency tests:
+
+- 50 requests at the same moment through a key limited to 10 per minute: exactly 10 get through.
+- 100 requests at the same moment against a budget that fits 10 worst-case holds, run 10 times: the key never spends more than its limit, every charge is counted exactly once, and every hold is released.
+
+Budget tests against a real Redis cover reserving, `402`, settling, releasing, a crashed call's hold being released after its TTL, expired reservations being released only once, and a changed limit reaching Redis.
 
 ## API
 
@@ -236,6 +268,7 @@ Docker must be running, but the Compose stack doesn't need to be: Testcontainers
 | POST | `/v1/chat/completions` | Virtual key | OpenAI-compatible chat (non-streaming for now) |
 | POST | `/api/admin/teams` | Admin key | Create a team |
 | POST | `/api/keys` | Admin key | Create a key; the raw key is returned once |
+| PUT | `/api/keys/{id}` | Admin key | Change a key's budget, RPM and TPM |
 | POST | `/api/keys/{id}/revoke` | Admin key | Revoke a key |
 | GET | `/actuator/health` | Anyone | Health check, including the database and Redis |
 
@@ -245,6 +278,8 @@ Errors use OpenAI's error shape, so OpenAI SDKs raise proper exceptions:
 {"error": {"message": "This API key has been revoked", "type": "invalid_api_key", "code": "invalid_api_key"}}
 ```
 
+Every response, errors included, carries an `x-request-id`. The gateway's log lines for that request show the same id, so quote it when reporting a problem.
+
 | Status | `type` | When |
 |---|---|---|
 | 400 | `model_not_found` | The model doesn't exist or has no active provider |
@@ -253,6 +288,7 @@ Errors use OpenAI's error shape, so OpenAI SDKs raise proper exceptions:
 | 401 | `invalid_admin_key` | Missing or wrong admin key on `/api` |
 | 402 | `insufficient_quota` | The key's budget can't cover this request's worst-case cost |
 | 403 | `model_not_allowed` | The key's allowlist doesn't include the model |
+| 404 | `key_not_found` | No key with that id (changing or revoking a key) |
 | 429 | `rate_limit_exceeded` | The key is over its RPM or TPM limit; `Retry-After` says when to retry |
 | 429 | `request_too_large` | The request alone needs more tokens than the key's TPM limit |
 | 500 | `pricing_not_configured` | The model's provider has no price yet; an admin must add one |
@@ -263,7 +299,7 @@ Errors use OpenAI's error shape, so OpenAI SDKs raise proper exceptions:
 - [x] v0.2: Virtual API keys and database-driven routing
 - [x] v0.3: Per-key RPM/TPM rate limits (Redis + Lua)
 - [x] v0.4: Reserve-and-settle budget engine (Redis + Lua)
-- [ ] v0.5: Budget proven under 100 parallel requests, limits editable through the API
+- [x] v0.5: Budget proven under 100 parallel requests, limits editable through the API
 - [ ] v0.7: SSE streaming and multi-provider fallback with circuit breakers
 - [ ] v0.8: Kafka usage pipeline into PostgreSQL
 - [ ] v1.0: Docker image, load test results
