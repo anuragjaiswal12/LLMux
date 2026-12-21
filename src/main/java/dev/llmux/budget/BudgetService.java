@@ -93,6 +93,13 @@ public class BudgetService {
         settle(reservation, 0, 0);
     }
 
+    /** Unconditional HSET: whether a reserve's HSETNX runs first or this does, the new limit wins. */
+    public void updateLimit(long keyId, long limitMicros){
+        redisTemplate
+                .opsForHash()
+                .put(budgetKey(keyId), "limit", String.valueOf(limitMicros));
+    }
+
     static String budgetKey(long keyId) {
         return "budget:{" + keyId + "}";
     }

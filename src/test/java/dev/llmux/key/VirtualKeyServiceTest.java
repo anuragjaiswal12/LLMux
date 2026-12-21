@@ -2,11 +2,14 @@ package dev.llmux.key;
 
 import dev.llmux.IntegrationTest;
 import dev.llmux.api.admin.CreateKeyRequest;
+import dev.llmux.api.admin.UpdateKeyRequest;
 import dev.llmux.api.error.GatewayException;
+import dev.llmux.budget.BudgetService;
 import dev.llmux.team.Team;
 import dev.llmux.team.TeamService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 import java.util.List;
@@ -18,10 +21,10 @@ public class VirtualKeyServiceTest extends IntegrationTest {
 
     @Autowired
     VirtualKeyService virtualKeyService;
-
     @Autowired
     TeamService teamService;
-
+    @Autowired
+    BudgetService budgetService;
     @Autowired
     JdbcClient jdbc;
 
@@ -73,5 +76,58 @@ public class VirtualKeyServiceTest extends IntegrationTest {
                 )
         )).isInstanceOf(GatewayException.class)
                 .hasMessageContaining("No team");
+    }
+
+    @Test
+    void updateLimitsReachesPostgresAndRedis(){
+        Team team = teamService.create("team-" + System.nanoTime());
+        CreatedKey createdKey = virtualKeyService.create(
+                new CreateKeyRequest(
+                        team.id(),
+                        null,
+                        1_000L,
+                        10,
+                        10_000,
+                        null,
+                        null
+                )
+        );
+        VirtualKey before = virtualKeyService.findByRawKey(createdKey.key()).orElseThrow();
+
+        budgetService.reserve(before, 800);         // first use: Redis now holds limit = 1000
+
+        assertThatThrownBy(() -> budgetService.reserve(before, 800))
+                .isInstanceOf(GatewayException.class);      // 800 + 800 > 1000
+
+        virtualKeyService.updateLimits(createdKey.id(), new UpdateKeyRequest(
+                2_000L,
+                20,
+                20_000
+        ));
+
+        VirtualKey after = virtualKeyService.findByRawKey(createdKey.key()).orElseThrow();
+        assertThat(after.budgetLimitMicros()).isEqualTo(2_000);
+        assertThat(after.rpmLimit()).isEqualTo(20);
+        assertThat(after.tpmLimit()).isEqualTo(20_000);
+
+        // Without the Redis write, HSETNX would keep 1000 and this would be a 402
+        budgetService.reserve(after, 800);      // 800 + 800 ≤ 2000
+    }
+
+    @Test
+    void updatingAnUnknownKeyIs404(){
+        assertThatThrownBy(() -> virtualKeyService.updateLimits(
+                999_999L,
+                new UpdateKeyRequest(
+                        0L,
+                        1,
+                        1
+                )
+        ))
+                .isInstanceOfSatisfying(
+                        GatewayException.class,
+                        ex -> assertThat(ex.status()).isEqualTo(HttpStatus.NOT_FOUND)
+                );
+
     }
 }
