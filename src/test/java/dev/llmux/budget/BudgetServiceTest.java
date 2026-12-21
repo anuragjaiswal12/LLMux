@@ -98,12 +98,12 @@ public class BudgetServiceTest extends IntegrationTest {
         assertThat(budget)
                 .containsEntry("spent", "250")
                 .containsEntry("reserved", "0")
-                .doesNotContainKey("rl:" + reservation.id());
+                .doesNotContainKey("r:" + reservation.id());
         assertThat(
                 redisTemplate
                         .opsForZSet()
-                        .score(budgetService.expiryKey(virtualKey.id()), reservation.id())
-        );
+                        .score(BudgetService.expiryKey(virtualKey.id()), reservation.id())
+        ).isNull();
 
         // The unused 350 came back: 250 spent + 750 = 1000 fits exactly
         budgetService.reserve(virtualKey, 750);
