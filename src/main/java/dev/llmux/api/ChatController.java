@@ -28,7 +28,7 @@ public class ChatController {
     @PostMapping("/v1/chat/completions")
     public ResponseEntity<ChatResponse> chat(@RequestAttribute(ApiKeyAuthFilter.KEY_ATTRIBUTE) VirtualKey virtualKey,
                                              @Valid @RequestBody ChatRequest request){
-        if(Boolean.TRUE.equals(request.stream())){
+        if(request.streaming()){
             throw new GatewayException(
                     HttpStatus.BAD_REQUEST,
                     "invalid_request_error",

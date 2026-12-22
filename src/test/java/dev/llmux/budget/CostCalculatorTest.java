@@ -97,7 +97,8 @@ public class CostCalculatorTest {
                 ),
                 null,
                 maxTokens,
-                null
+                null,
+                null        // streamOptions
         );
     }
 }

@@ -46,7 +46,14 @@ public class TokenEstimatorTest {
 
     @Test
     void nullContentCountsOnlyOverhead() {
-        ChatRequest request = new ChatRequest("m", List.of(new Message("assistant", null)), null, 100, null);
+        ChatRequest request = new ChatRequest(
+                "m",
+                List.of(new Message("assistant", null)),
+                null,
+                100,
+                null,
+                null
+        );
         assertThat(estimator.estimate(request)).isEqualTo(OVERHEAD + 100);
     }
 
@@ -81,6 +88,6 @@ public class TokenEstimatorTest {
         for (String content : contents) {
             messages.add(new Message("user", content));
         }
-        return new ChatRequest("m", messages, null, maxTokens, null);
+        return new ChatRequest("m", messages, null, maxTokens, null, null);
     }
 }

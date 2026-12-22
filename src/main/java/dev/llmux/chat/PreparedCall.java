@@ -20,6 +20,6 @@ public record PreparedCall(
 ) {
     /** What goes upstream: the provider's own name for the model. */
     public ChatRequest upstreamRequest(){
-        return request.withModel(route.providerModelName());
+        return request.forUpstream(route.providerModelName());
     }
 }
