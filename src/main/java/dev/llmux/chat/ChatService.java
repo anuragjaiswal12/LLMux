@@ -116,7 +116,7 @@ public class ChatService {
     }
 
     /** Replaces the hold with the real cost and corrects TPM. Returns the budget left. */
-    private long settle(PreparedCall preparedCall, Usage usage){
+    public long settle(PreparedCall preparedCall, Usage usage){
         Reservation reservation = preparedCall.reservation();
 
         if(usage == null || usage.promptTokens() == null || usage.completionTokens() == null){

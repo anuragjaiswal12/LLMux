@@ -7,6 +7,7 @@ import dev.llmux.budget.BudgetService;
 import dev.llmux.budget.CostCalculator;
 import dev.llmux.budget.Reservation;
 import dev.llmux.chat.ChatService;
+import dev.llmux.chat.StreamRelay;
 import dev.llmux.key.VirtualKey;
 import dev.llmux.key.VirtualKeyService;
 import dev.llmux.provider.LlmProvider;
@@ -53,15 +54,14 @@ public class ChatAuthTest {
 
     @MockitoBean
     VirtualKeyService virtualKeyService;
-
     @MockitoBean
     RateLimiter rateLimiter;    // needs Redis, so mock it; the mock's check() does nothing
-
     @MockitoBean
     ModelRegistry modelRegistry;
-
     @MockitoBean
     BudgetService budgetService;    // needs Redis, so mock it
+    @MockitoBean
+    StreamRelay streamRelay;
 
     @Test
     void missingKeyIs401() throws Exception{
