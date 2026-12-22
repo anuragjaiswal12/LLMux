@@ -47,7 +47,7 @@ public class ChatAuthTest {
             {"model": "llama3.2:1b", "messages": [{"role": "user", "content": "hi"}]}
             """;
     private static final Price PRICE = new Price(100_000, 200_000);
-    private static final Reservation RESERVATION = new Reservation(1, "r-1", 500);
+    private static final Reservation RESERVATION = new Reservation(1, "r-1", 500, 10_000);
 
     @Autowired
     MockMvc mvc;

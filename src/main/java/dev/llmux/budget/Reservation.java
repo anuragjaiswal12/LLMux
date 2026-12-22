@@ -4,6 +4,7 @@ package dev.llmux.budget;
 public record Reservation(
         long keyId,
         String id,
-        long amountMicros
+        long amountMicros,
+        long remainingMicros    // budget left with this hold in place: all a stream can send as a header
 ) {
 }

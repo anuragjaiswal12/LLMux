@@ -44,6 +44,8 @@ public class BudgetServiceTest extends IntegrationTest {
                         .opsForZSet()
                         .score(BudgetService.expiryKey(virtualKey.id()), reservation.id())
         ).isNotNull();
+        // limit 1,000 - spent 0 - reserved 300: what the stream header will show
+        assertThat(reservation.remainingMicros()).isEqualTo(700);
     }
 
     @Test

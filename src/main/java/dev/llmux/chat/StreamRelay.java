@@ -2,6 +2,7 @@ package dev.llmux.chat;
 
 import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.api.error.ErrorResponse;
+import dev.llmux.budget.BudgetService;
 import dev.llmux.key.VirtualKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -75,6 +76,10 @@ public class StreamRelay {
         }
         return ResponseEntity.ok()
                 .headers(preparedCall.rateLimits().toHeaders())
+                // A lower bound on streams: the hold is still at its worst case when headers go out
+                .header(BudgetService.REMAINING_HEADER, String.valueOf(
+                        preparedCall.reservation().remainingMicros()
+                ))
                 .header(HttpHeaders.CACHE_CONTROL, "no-cache")
                 .header("X-Accel-Buffering", "no")     // tells nginx to pass each event straight on
                 .body(emitter);
@@ -105,7 +110,7 @@ public class StreamRelay {
             sendError(emitter);
             return;
         }
-        chatService.settle(preparedCall, null);
+        chatService.settle(preparedCall, streamState.usage());
         finish(emitter);
     }
 
