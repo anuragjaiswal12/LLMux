@@ -81,13 +81,23 @@ public class StreamRelay {
     }
 
     private void relay(PreparedCall preparedCall, SseEmitter emitter){
+        StreamState streamState = new StreamState(
+                jsonMapper,
+                preparedCall.request().model(),
+                preparedCall.request().clientWantsUsage()
+        );
         try{
             preparedCall
                     .route()
                     .provider()
                     .stream(
                             preparedCall.upstreamRequest(),
-                            payload -> send(emitter, payload)
+                            payload -> {
+                                String chunk = streamState.process(payload);
+                                if(chunk != null){
+                                    send(emitter, chunk);
+                                }
+                            }
                     );
         } catch(RuntimeException ex){
             chatService.release(preparedCall);
