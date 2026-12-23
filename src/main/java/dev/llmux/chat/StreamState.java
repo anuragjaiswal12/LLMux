@@ -16,6 +16,7 @@ public class StreamState {
     private final boolean clientWantsUsage;
 
     private Usage usage;
+    private final StringBuilder completionText = new StringBuilder();
 
     public StreamState(JsonMapper jsonMapper, String clientModel, boolean clientWantsUsage){
         this.jsonMapper = jsonMapper;
@@ -28,6 +29,14 @@ public class StreamState {
         JsonNode node = jsonMapper.readTree(payload);
         if(!(node instanceof ObjectNode chunk)){
             return payload;     // not a chunk object: nothing to rewrite
+        }
+
+        // Keep the streamed text: what gets counted when the provider sends no usage
+        for(JsonNode choice: chunk.path("choices")){
+            JsonNode content = choice.path("delta").path("content");
+            if(content.isString()){
+                completionText.append(content.asString());
+            }
         }
 
         JsonNode usageNode = chunk.get("usage");
@@ -56,5 +65,10 @@ public class StreamState {
     /** Usage from the provider, or null if it never sent any. */
     Usage usage(){
         return usage;
+    }
+
+    /** Everything the client was sent as content, for counting. */
+    String completionText(){
+        return completionText.toString();
     }
 }

@@ -65,4 +65,16 @@ public class StreamStateTest {
 
         assertThat(streamState.usage()).isNull();
     }
+
+    @Test
+    void keepsTheStreamedTextForCounting(){
+        StreamState streamState = new StreamState(jsonMapper, "m", false);
+
+        streamState.process(CONTENT);
+        streamState.process("""
+                {"id":"c1","model":"provider-name","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}""");
+        streamState.process(CONTENT);
+
+        assertThat(streamState.completionText()).isEqualTo("HiHi");     // the empty final delta adds nothing
+    }
 }

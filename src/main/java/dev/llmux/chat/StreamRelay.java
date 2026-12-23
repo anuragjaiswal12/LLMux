@@ -1,9 +1,11 @@
 package dev.llmux.chat;
 
 import dev.llmux.api.dto.ChatRequest;
+import dev.llmux.api.dto.Usage;
 import dev.llmux.api.error.ErrorResponse;
 import dev.llmux.budget.BudgetService;
 import dev.llmux.key.VirtualKey;
+import dev.llmux.ratelimit.TokenCounter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -30,11 +32,13 @@ public class StreamRelay {
     private final ExecutorService streamExecutor;
     private final JsonMapper jsonMapper;
     private final Duration streamTimeout;
+    private final TokenCounter tokenCounter;
 
     public StreamRelay(
             ChatService chatService,
             ExecutorService streamExecutor,
             JsonMapper jsonMapper,
+            TokenCounter tokenCounter,
             @Value("${llmux.stream-timeout}") Duration streamTimeout,
             @Value("${llmux.reservation-ttl}") Duration reservationTtl
     ){
@@ -48,6 +52,7 @@ public class StreamRelay {
         this.chatService = chatService;
         this.streamExecutor = streamExecutor;
         this.jsonMapper = jsonMapper;
+        this.tokenCounter = tokenCounter;
         this.streamTimeout = streamTimeout;
     }
 
@@ -110,7 +115,18 @@ public class StreamRelay {
             sendError(emitter);
             return;
         }
-        chatService.settle(preparedCall, streamState.usage());
+        // The provider's usage if it sent any, otherwise our own count of what was streamed
+        Usage usage = streamState.usage();
+        if(usage == null){
+            usage = tokenCounter.count(preparedCall.request(), streamState.completionText());
+            log.warn(
+                    "No usage from {}; charging a counted {} prompt + {} completion tokens",
+                    preparedCall.route().providerCode(),
+                    usage.promptTokens(),
+                    usage.completionTokens()
+            );
+        }
+        chatService.settle(preparedCall, usage);
         finish(emitter);
     }
 
