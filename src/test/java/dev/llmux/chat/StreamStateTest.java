@@ -77,4 +77,14 @@ public class StreamStateTest {
 
         assertThat(streamState.completionText()).isEqualTo("HiHi");     // the empty final delta adds nothing
     }
+
+    @Test
+    void startedOnlyOnceAChunkArrives(){
+        StreamState state = new StreamState(jsonMapper, "m", false);
+        assertThat(state.started()).isFalse();
+
+        state.process(CONTENT);
+
+        assertThat(state.started()).isTrue();
+    }
 }

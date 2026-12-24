@@ -16,6 +16,7 @@ public class StreamState {
     private final boolean clientWantsUsage;
 
     private Usage usage;
+    private boolean started;
     private final StringBuilder completionText = new StringBuilder();
 
     public StreamState(JsonMapper jsonMapper, String clientModel, boolean clientWantsUsage){
@@ -26,6 +27,7 @@ public class StreamState {
 
     /** The chunk to send to the client, or null to send nothing. */
     String process(String payload){
+        started = true;     // the provider has answered, so from here on it bills
         JsonNode node = jsonMapper.readTree(payload);
         if(!(node instanceof ObjectNode chunk)){
             return payload;     // not a chunk object: nothing to rewrite
@@ -70,5 +72,10 @@ public class StreamState {
     /** Everything the client was sent as content, for counting. */
     String completionText(){
         return completionText.toString();
+    }
+
+    /** Whether any chunk arrived. If none did, the provider never answered and there's nothing to charge. */
+    boolean started(){
+        return started;
     }
 }

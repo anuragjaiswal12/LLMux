@@ -22,6 +22,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Component
 public class StreamRelay {
@@ -60,25 +61,41 @@ public class StreamRelay {
         // Every check runs here, on the request thread, so a 400/402/403/429 is still a normal response
         PreparedCall preparedCall = chatService.prepare(virtualKey, incoming);
 
-        SseEmitter emitter = new SseEmitter(streamTimeout.toMillis());
+        SseEmitter emitter = new SseEmitter(streamTimeout.toMillis());      // total stream time, not idle time
+        AtomicBoolean ended = new AtomicBoolean();      // the client gets exactly one ending: [DONE] or an error
+        StreamStopper streamStopper = new StreamStopper();
         Map<String, String> mdc = MDC.getCopyOfContextMap();    // MDC is per thread: hand the request id over
 
         try{
-            streamExecutor.execute(() -> {
-                if(mdc != null){
-                    MDC.setContextMap(mdc);
-                }
-                try{
-                    relay(preparedCall, emitter);
-                }finally {
-                    MDC.clear();
-                }
-            });
+            streamStopper.attach(
+                streamExecutor.submit(() -> {
+                    if(mdc != null){
+                        MDC.setContextMap(mdc);
+                    }
+                    try{
+                        relay(preparedCall, emitter, ended, streamStopper);
+                    } catch(RuntimeException ex){
+                        // submit() keeps a task's exception in its Future, which nobody reads: log it here
+                        log.error("Stream crashed", ex);
+                    } finally {
+                        MDC.clear();
+                    }
+                })
+            );
         } catch(RejectedExecutionException ex){
             // Shutting down: the stream never starts, so give the hold back
             chatService.release(preparedCall);
             throw ex;
         }
+
+        // These only stop the stream thread. Billing stays on that thread, so it runs exactly once.
+        emitter.onTimeout(() -> {
+            end(emitter, ended, error("timeout", "The stream took longer than " + streamTimeout));
+            streamStopper.stop();
+        });
+
+        emitter.onError(ex -> streamStopper.stop());        // the container noticed the client has gone
+
         return ResponseEntity.ok()
                 .headers(preparedCall.rateLimits().toHeaders())
                 // A lower bound on streams: the hold is still at its worst case when headers go out
@@ -90,12 +107,19 @@ public class StreamRelay {
                 .body(emitter);
     }
 
-    private void relay(PreparedCall preparedCall, SseEmitter emitter){
+    private void relay(
+            PreparedCall preparedCall,
+            SseEmitter emitter,
+            AtomicBoolean ended,
+            StreamStopper streamStopper
+    ){
         StreamState streamState = new StreamState(
                 jsonMapper,
                 preparedCall.request().model(),
                 preparedCall.request().clientWantsUsage()
         );
+
+        RuntimeException failure = null;
         try{
             preparedCall
                     .route()
@@ -110,24 +134,45 @@ public class StreamRelay {
                             }
                     );
         } catch(RuntimeException ex){
-            chatService.release(preparedCall);
-            log.warn("Stream from {} failed: {}", preparedCall.route().providerCode(), ex.toString());
-            sendError(emitter);
-            return;
+            // A provider error, a failed send (client gone), or a stop from the timeout or disconnect callback
+            failure = ex;
         }
-        // The provider's usage if it sent any, otherwise our own count of what was streamed
-        Usage usage = streamState.usage();
-        if(usage == null){
-            usage = tokenCounter.count(preparedCall.request(), streamState.completionText());
-            log.warn(
-                    "No usage from {}; charging a counted {} prompt + {} completion tokens",
-                    preparedCall.route().providerCode(),
-                    usage.promptTokens(),
-                    usage.completionTokens()
-            );
+
+        streamStopper.startBilling();
+        bill(preparedCall, streamState);        // exactly once, however the stream ended
+
+        if(failure == null){
+            end(emitter, ended, "[DONE]");
+        } else {
+            log.warn("Stream from {} ended early: {}", preparedCall.route().providerCode(), failure.toString());
+            end(emitter, ended, error("provider_error", "The provider failed during the stream"));
         }
-        chatService.settle(preparedCall, usage);
-        finish(emitter);
+    }
+
+    /** Nothing if the provider never answered; otherwise its usage, or our count of what was streamed. */
+    private void bill(PreparedCall preparedCall, StreamState streamState){
+        try{
+            if(!streamState.started()){
+                // Refused, an error status, or stopped before the first chunk: nothing was streamed
+                chatService.release(preparedCall);
+                return;
+            }
+            Usage usage = streamState.usage();
+
+            if(usage == null){
+                // No final chunk: the provider doesn't send one, or the stream ended early
+                usage = tokenCounter.count(preparedCall.request(), streamState.completionText());
+                log.info(
+                        "Charging a counted {} prompt + {} completion tokens",
+                        usage.promptTokens(),
+                        usage.completionTokens()
+                );
+            }
+            chatService.settle(preparedCall, usage);
+        } catch(RuntimeException ex){
+            // Redis unreachable: the hold is released when its TTL passes, and this stream goes uncharged
+            log.error("Could not bill reservation {}: {}", preparedCall.reservation().id(), ex.toString());
+        }
     }
 
     /** Forwards one chunk. A failed write means the client has gone. */
@@ -140,29 +185,21 @@ public class StreamRelay {
         }
     }
 
-    private static void finish(SseEmitter emitter){
+    /** The stream's one ending. Whoever calls first wins; later calls do nothing. */
+    private static void end(SseEmitter emitter, AtomicBoolean ended, String lastEvent){
+        if(!ended.compareAndSet(false, true)){
+            return;
+        }
         try{
-            emitter.send(SseEmitter.event().data("[DONE]"));        // what OpenAI clients wait for
+            emitter.send(SseEmitter.event().data(lastEvent));
             emitter.complete();
-        } catch(IOException ex){
-            // The client left after the last chunk; it's already billed
+        } catch(IOException | IllegalStateException ex){
+            // The client is gone, or the container has already closed the response
         }
     }
 
-    private void sendError(SseEmitter emitter){
-        // The 200 is already sent, so the error goes inside the stream. The OpenAI SDK raises
-        // APIError on it. Generic message: provider details go to the log, not to the client.
-        String body = jsonMapper.writeValueAsString(
-                ErrorResponse.of(
-                        "provider_error",
-                        "The provider failed during the stream"
-                )
-        );
-        try{
-            emitter.send(SseEmitter.event().data(body));
-            emitter.complete();
-        } catch(IOException ex){
-            // The client is gone too
-        }
+    /** The OpenAI SDK raises APIError on this. Generic message: provider details go to the log. */
+    private String error(String type, String message){
+        return jsonMapper.writeValueAsString(ErrorResponse.of(type, message));
     }
 }
