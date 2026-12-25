@@ -11,6 +11,7 @@ public class StreamStopper {
 
     private Future<?> task;
     private boolean billing;
+    private boolean timedOut;
 
     synchronized void attach(Future<?> task){
         this.task = task;
@@ -31,5 +32,15 @@ public class StreamStopper {
         // An interrupt that arrived before this point is still set (the JDK HTTP client even sets it
         // again when it throws). Clear it, or Lettuce's blocking calls throw during the settle.
         Thread.interrupted();
+    }
+
+    /** From the stream's deadline: same as stop(), but remembers why, for the client's error event. */
+    synchronized void timeOut(){
+        timedOut = true;
+        stop();
+    }
+
+    synchronized boolean timedOut(){
+        return timedOut;
     }
 }

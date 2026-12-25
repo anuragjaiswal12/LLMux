@@ -12,6 +12,7 @@ import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
+import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import tools.jackson.databind.json.JsonMapper;
@@ -19,9 +20,11 @@ import tools.jackson.databind.json.JsonMapper;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @Component
@@ -32,14 +35,16 @@ public class StreamRelay {
     private final ChatService chatService;
     private final ExecutorService streamExecutor;
     private final JsonMapper jsonMapper;
-    private final Duration streamTimeout;
     private final TokenCounter tokenCounter;
+    private final TaskScheduler taskScheduler;
+    private final Duration streamTimeout;
 
     public StreamRelay(
             ChatService chatService,
             ExecutorService streamExecutor,
             JsonMapper jsonMapper,
             TokenCounter tokenCounter,
+            TaskScheduler taskScheduler,
             @Value("${llmux.stream-timeout}") Duration streamTimeout,
             @Value("${llmux.reservation-ttl}") Duration reservationTtl
     ){
@@ -54,6 +59,7 @@ public class StreamRelay {
         this.streamExecutor = streamExecutor;
         this.jsonMapper = jsonMapper;
         this.tokenCounter = tokenCounter;
+        this.taskScheduler = taskScheduler;
         this.streamTimeout = streamTimeout;
     }
 
@@ -61,8 +67,9 @@ public class StreamRelay {
         // Every check runs here, on the request thread, so a 400/402/403/429 is still a normal response
         PreparedCall preparedCall = chatService.prepare(virtualKey, incoming);
 
-        SseEmitter emitter = new SseEmitter(streamTimeout.toMillis());      // total stream time, not idle time
-        AtomicBoolean ended = new AtomicBoolean();      // the client gets exactly one ending: [DONE] or an error
+        // No SseEmitter timeout (-1): Spring marks the emitter completed before it calls onTimeout,
+        // so a timeout event could never be sent from there. Our own deadline below replaces it.
+        SseEmitter emitter = new SseEmitter(-1L);
         StreamStopper streamStopper = new StreamStopper();
         Map<String, String> mdc = MDC.getCopyOfContextMap();    // MDC is per thread: hand the request id over
 
@@ -73,10 +80,12 @@ public class StreamRelay {
                         MDC.setContextMap(mdc);
                     }
                     try{
-                        relay(preparedCall, emitter, ended, streamStopper);
+                        relay(preparedCall, emitter, streamStopper);
                     } catch(RuntimeException ex){
-                        // submit() keeps a task's exception in its Future, which nobody reads: log it here
+                        // submit() keeps a task's exception in its Future, which nobody reads: log it here.
+                        // And end the stream: with no emitter timeout, nothing else would.
                         log.error("Stream crashed", ex);
+                        end(emitter, error("api_error", "The stream failed inside LLMux"));
                     } finally {
                         MDC.clear();
                     }
@@ -88,13 +97,11 @@ public class StreamRelay {
             throw ex;
         }
 
-        // These only stop the stream thread. Billing stays on that thread, so it runs exactly once.
-        emitter.onTimeout(() -> {
-            end(emitter, ended, error("timeout", "The stream took longer than " + streamTimeout));
-            streamStopper.stop();
-        });
-
-        emitter.onError(ex -> streamStopper.stop());        // the container noticed the client has gone
+        // The deadline only stops the stream thread. That thread still bills and sends the timeout
+        // event itself, so billing and the stream's ending each happen in exactly one place.
+        ScheduledFuture<?> deadline = taskScheduler.schedule(streamStopper::timedOut, Instant.now().plus(streamTimeout));
+        emitter.onCompletion(() -> deadline.cancel(false));         // finished in time: drop the timer
+        emitter.onError(ex -> streamStopper.stop());             // the container noticed the client has gone
 
         return ResponseEntity.ok()
                 .headers(preparedCall.rateLimits().toHeaders())
@@ -110,7 +117,6 @@ public class StreamRelay {
     private void relay(
             PreparedCall preparedCall,
             SseEmitter emitter,
-            AtomicBoolean ended,
             StreamStopper streamStopper
     ){
         StreamState streamState = new StreamState(
@@ -142,10 +148,13 @@ public class StreamRelay {
         bill(preparedCall, streamState);        // exactly once, however the stream ended
 
         if(failure == null){
-            end(emitter, ended, "[DONE]");
+            end(emitter, "[DONE]");
+        } else if(streamStopper.timedOut()){
+            log.warn("Stream from {} passed its {} deadline", preparedCall.route().providerCode(), streamTimeout);
+            end(emitter, error("timeout", "The stream took longer than " + streamTimeout));
         } else {
             log.warn("Stream from {} ended early: {}", preparedCall.route().providerCode(), failure.toString());
-            end(emitter, ended, error("provider_error", "The provider failed during the stream"));
+            end(emitter, error("provider_error", "The provider failed during the stream"));
         }
     }
 
@@ -185,11 +194,8 @@ public class StreamRelay {
         }
     }
 
-    /** The stream's one ending. Whoever calls first wins; later calls do nothing. */
-    private static void end(SseEmitter emitter, AtomicBoolean ended, String lastEvent){
-        if(!ended.compareAndSet(false, true)){
-            return;
-        }
+    /** Sends the stream's last event, [DONE] or an error, and closes it. */
+    private static void end(SseEmitter emitter, String lastEvent){
         try{
             emitter.send(SseEmitter.event().data(lastEvent));
             emitter.complete();

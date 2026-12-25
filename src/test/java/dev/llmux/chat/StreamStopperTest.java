@@ -59,4 +59,19 @@ public class StreamStopperTest {
 
         assertThat(Thread.currentThread().isInterrupted()).isFalse();
     }
+
+    @Test
+    void timeOutStopsTheStreamAndRemembersWhy(){
+        StreamStopper stopper = new StreamStopper();
+        Future<?> task = executorService.submit(() -> {
+            Thread.sleep(10_000);
+            return null;
+        });
+        stopper.attach(task);
+
+        stopper.timeOut();
+
+        assertThat(task.isCancelled()).isTrue();
+        assertThat(stopper.timedOut()).isTrue();
+    }
 }
