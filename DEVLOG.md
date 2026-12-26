@@ -345,3 +345,114 @@
 - **Differently:** mutation-check every new test once. Before writing an update, check where each
   value is read at request time; that decides which stores the update has to touch.
 - **Time:** planned 7 h + 3–4 h buffer; actual 3 h.
+
+## Sprint 6 (v0.6) — Streaming and virtual threads
+- **Shipped:**
+    - Virtual threads on (`spring.threads.virtual.enabled`). Each stream runs on its own virtual
+      thread from a thread-per-task executor (`llmux-stream-N`), never a pool; the request id is
+      copied into the stream thread's MDC, so its log lines carry it too.
+    - `ChatService` split into `prepare` (allowlist, route, price, rate limit, hold) plus `settle`
+      and `release`, returning a `PreparedCall`. A stream runs every check before its first byte,
+      so 400/402/403/429 are still normal responses with the right status.
+    - `stream_options` on `ChatRequest`. `forUpstream()` always asks the provider for usage on a
+      stream and never sends `stream_options` on a non-streaming call (OpenAI rejects it there).
+    - `LlmProvider.stream()`: `OpenAiProvider` reads the body line by line through one UTF-8
+      reader, forwards each `data:` payload, swallows `[DONE]`, throws the same
+      `RestClientResponseException` as `retrieve()` on an error status, and treats a connection
+      closed before `[DONE]` as a failure.
+    - `StreamRelay` returns an `SseEmitter` with the rate-limit headers, `Cache-Control: no-cache`
+      and `X-Accel-Buffering: no`. Errors after the 200 go out as an OpenAI-style error event,
+      which the OpenAI SDK raises as `APIError`.
+    - `StreamState`, one per stream: puts back the model name the client sent, keeps the usage
+      (last one wins), hides the usage chunk from clients that didn't ask for it, and collects the
+      streamed text.
+    - `x-llmux-budget-remaining` on streams: the value right after the hold, a lower bound, since
+      headers go out before the real cost is known. `Reservation` now carries it.
+    - `TokenCounter` (jtokkit, `o200k_base`) bills a stream that has no usage: prompt plus the
+      streamed text, completion capped at `max_tokens`.
+    - Every stream is billed exactly once, however it ends: finished → provider usage or the
+      count; provider error, client hang-up or timeout → the count of what was streamed; nothing
+      streamed → the hold is released.
+    - LLMux's own stream deadline (`llmux.stream-timeout`, 4 min) through Spring's
+      `TaskScheduler`, so the client gets a `timeout` event. Startup fails if `stream-timeout`
+      isn't below `reservation-ttl`.
+    - `Usage` ignores unknown fields (`prompt_tokens_details`); `@Valid` on `messages` moved to the
+      element type (Hibernate Validator warning HV000271).
+    - Tests: `ChatRequestTest` (stream options), `StreamStateTest`, `TokenCounterTest`,
+      `StreamStopperTest`, and `StreamRelayTest` against WireMock on a real port: streaming with
+      usage, no usage chunk, client hang-up, deadline, provider 503. 91 tests.
+    - `demo/stream.py`: live tokens with the OpenAI Python SDK; Ctrl+C still settles the budget.
+- **Broke:**
+    - After Step 5, every stream was still charged the full hold: `relay()` kept the Step 4
+      placeholder `settle(call, null)`. Found because the "no usage" WARN kept appearing while curl
+      showed the usage chunk arriving. Curl straight to Ollama, curl through LLMux and a look at
+      the code narrowed it to one line in one pass.
+      Lesson: a line marked TEMPORARY needs a test that fails while it's still there.
+    - The timeout event never reached the client: it got a truncated stream that ended without
+      `[DONE]` or an error, which the OpenAI SDK treats as complete. Spring marks an `SseEmitter`
+      completed before it runs `onTimeout`, so the `send()` inside the callback threw
+      `IllegalStateException`, which `end()` swallowed. Billing was right the whole time. The log
+      showed it: `AsyncRequestTimeoutException ... Response already committed`. Fix: no emitter
+      timeout (`-1`); LLMux's own deadline stops the stream thread, which sends the event itself.
+      Lesson: read the client's output next to the server log, not the log alone.
+    - The deadline then fired on time and did nothing: `schedule(streamStopper::timedOut, ...)`
+      referenced the boolean getter, not `timeOut()`. A method reference to a method that returns
+      a value is accepted where a `void` `Runnable` is expected; the value is thrown away. A TEMP
+      lambda that called `timeOut()` worked, which hid it during the manual check; the WireMock
+      timeout test caught it. Fix: the getter is now `wasTimedOut()`.
+      Lesson: name an action and its flag so one letter can't swap them.
+    - First WireMock run: four of five tests failed with `StreamReadException: Unexpected character
+      ('\')`. Pasting the test into IntelliJ doubled the text block's line-continuation backslash,
+      so each chunk's JSON arrived split over two lines; the reader takes each `data:` line as a
+      whole payload and failed on the first half. Fix: no `\` continuation, `.replace("\n", "")`.
+    - A test expected `data:[DONE]`, but Spring writes `data: [DONE]`. The `but was` showed it.
+    - Key 3 had a hold 68 hours old: its only request on Dec 22 was a stream running when the app
+      was restarted. Nothing inside the JVM survives that; the hold had expired and was released
+      by the key's next request, as the reservation TTL is designed to do.
+    - Manual checks went wrong twice before the code did: `HGETALL` on the wrong key id returned
+      nothing, and in PowerShell `curl` is `Invoke-WebRequest`, which waits for the whole response.
+      Fix: `redis-cli --scan --pattern 'budget:*'` first; Git Bash or `curl.exe` for streams.
+- **Decisions:**
+    - `SseEmitter` plus one virtual thread per stream, not a pool: a pool would cap concurrent
+      streams again. Disconnects are noticed on the next write; the failed `send()` escapes the
+      read loop, and `exchange()` closes the upstream connection, so Ollama stops generating.
+    - The provider owns the protocol in (strips `data:`, swallows `[DONE]`), the relay owns the
+      protocol out (sends `[DONE]` or the error). Anthropic and Bedrock (Sprint 10) won't touch the
+      relay.
+    - Always ask the provider for usage; forward the usage chunk only if the client asked. Its
+      `"choices": []` breaks clients that read `chunk.choices[0]`.
+    - Chunks are rewritten as a JSON tree, not a record, so fields LLMux doesn't model reach the
+      client untouched (Ollama's `timings` came through).
+    - Only the stream thread bills. The timeout and disconnect callbacks just stop it (an
+      interrupt), so `bill()` has one call site. `StreamStopper` takes a lock so no stop can land
+      once billing starts, and clears an earlier interrupt: the JDK HTTP client sets the flag again
+      when it throws, Lettuce's blocking calls fail on an interrupted thread, and retrying a
+      half-finished settle could charge twice.
+    - Nothing streamed → release, the same rule as a failed non-streaming call. Something streamed
+      → the provider's usage, or the count.
+    - jtokkit `o200k_base` for every model, because LLMux has no per-model tokenizer.
+      `countTokensOrdinary`, because client text containing `<|endoftext|>` would make the other
+      method throw. The count never exceeds the reservation (each token covers at least one byte;
+      completion capped at `max_tokens`), so the Sprint 5 no-overspend argument still holds.
+    - The budget header on a stream is a lower bound; the true figure is only known after settle.
+    - Errors after the 200 tell the client "The provider failed during the stream"; provider
+      details go to the log.
+    - `stream-timeout` is total stream time, not idle time, and must stay below `reservation-ttl`
+      so a long stream's hold can't expire while it runs.
+    - `submit()` instead of `execute()` (the deadline needs the `Future`), with a catch-all
+      `log.error` inside the task, because nothing ever reads that `Future`.
+    - Known gaps: the count can undercharge the prompt (29 counted against Ollama's 38 for the
+      same prompt: Llama 3's template adds more tokens than the 8 per message LLMux allows); it is
+      only used for cut-off streams and providers that never send usage. A provider may bill tokens
+      it generated after a disconnect, before the connection closed. An event split over several
+      `data:` lines isn't supported (OpenAI, Ollama and Azure always send one line). The upstream
+      read timeout covers only the response headers, so the deadline is the only bound on a
+      provider that stalls mid-stream. On shutdown the executor waits for open streams, up to the
+      stream timeout. A failure after the 200 can only be an error event, so Sprint 7's fallback
+      can switch provider only before the first chunk. A revoked key's `budget:{id}` hash stays in
+      Redis.
+- **Differently:** write the WireMock test before the manual checks; it caught a bug the manual
+  checks had hidden. Read the client output and the server log together. Restart, or run
+  `mvn clean`, before drawing conclusions from behaviour that doesn't match the code. Name actions
+  and flags so they can't be confused.
+- **Time:** planned 10 h; actual 6.5 h.

@@ -4,16 +4,17 @@ Self-hosted, OpenAI-compatible LLM gateway in Java 21 and Spring Boot.
 
 Teams call LLMux exactly like the OpenAI API. LLMux forwards each request to an LLM provider and returns the answer in the OpenAI format, so any OpenAI SDK works by changing only `base_url`.
 
-> **Status: in development.** Providers, models and routes live in PostgreSQL and are reloaded every 30 seconds, so routing changes need no restart. Every `/v1` request needs a virtual API key, and each key has its own requests-per-minute and tokens-per-minute limits and a spending budget that it cannot go over. An admin can change a key's limits through the API, and they apply to its next request.
-> Coming next: streaming, provider fallback and usage tracking.
+> **Status: in development.** Providers, models and routes live in PostgreSQL and are reloaded every 30 seconds, so routing changes need no restart. Every `/v1` request needs a virtual API key, and each key has its own requests-per-minute and tokens-per-minute limits and a spending budget that it cannot go over. An admin can change a key's limits through the API, and they apply to its next request. Responses can be streamed token by token, and every stream is billed for what it actually used, even when the client hangs up halfway.
+> Coming next: provider fallback and usage tracking.
 
 ## Tech stack
 
-- Java 21, Spring Boot 4
+- Java 21, Spring Boot 4, virtual threads (one per open stream)
 - PostgreSQL with Flyway migrations, accessed through `JdbcClient`
 - Redis for rate-limit counters and budgets, updated atomically by Lua scripts
+- jtokkit to count streamed tokens when a provider doesn't report usage
 - Ollama for free local models
-- Docker Compose for local infrastructure, Testcontainers for integration tests
+- Docker Compose for local infrastructure; Testcontainers and WireMock for integration tests
 
 ## How routing works
 
@@ -78,7 +79,7 @@ Tip: the full `max_tokens` counts toward TPM until the reply arrives, so set it 
 Each key has a spending limit (`budgetLimitMicros`, in micro-USD: `5000000` = $5). LLMux guarantees a key can't spend more than that, even with many requests in flight at once. It works in two steps around every provider call:
 
 1. **Reserve.** Before the call, LLMux works out the most the request could cost: every prompt byte counted as a token (a token is always at least one byte) plus the full `max_tokens`, at the model's current price. A Lua script checks `spent + reserved + cost ≤ limit` and holds that amount, all in one atomic step. If it doesn't fit, the request gets `402 insufficient_quota` and never reaches the provider.
-2. **Settle.** After the call, the hold is removed and the real cost, from the provider's `usage`, is added to `spent`. If the call fails, the whole hold is given back. If the provider sends no `usage`, the full hold is charged, because the real cost can't be known.
+2. **Settle.** After the call, the hold is removed and the real cost, from the provider's `usage`, is added to `spent`. If the call fails, the whole hold is given back. If a non-streaming response has no `usage`, the full hold is charged, because the real cost can't be known. Streams are billed by their own rules (see [Streaming](#streaming)).
 
 If the gateway crashes between the two steps, the hold expires after `llmux.reservation-ttl` (5 minutes) and is released on the key's next request. Until then, that money can't be used.
 
@@ -87,6 +88,8 @@ Every response says how much of the budget is left, in micro-USD, counting other
 ```
 x-llmux-budget-remaining: 4998766
 ```
+
+On a stream, the headers go out before the real cost is known, so the value there is what's left with this request's worst case still held: the real figure afterwards is the same or higher.
 
 The budget lives in Redis, in a hash per key:
 
@@ -101,6 +104,38 @@ Things to know:
 - **`402`, not `429`.** OpenAI itself returns `429 insufficient_quota` when credit runs out, and the OpenAI SDKs retry 429s automatically. Retrying can't help when the budget is gone, so LLMux uses `402` and keeps OpenAI's `type`.
 - **Spend isn't saved to PostgreSQL yet.** Until the usage pipeline lands (v0.8), restarting Redis resets every key's spend.
 - **A call that outlives the TTL can overshoot.** If a provider call takes longer than `llmux.reservation-ttl`, its hold is released and other requests may spend that money; the slow call is still charged when it finishes, because the provider bills it either way. The TTL is set well above the provider timeout (120 s), so this only happens if the gateway stalls.
+
+## Streaming
+
+Send `"stream": true` and LLMux forwards the provider's tokens as server-sent events the moment they arrive, in OpenAI's chunk format. The OpenAI SDKs work unchanged (`stream=True`).
+
+Every check (key, allowlist, model, price, rate limit, budget) runs before the first byte, so those failures are still normal `4xx` responses. Once the stream has started, the status is already `200`, so a later failure arrives as a final error event in OpenAI's error shape, which the OpenAI SDKs raise as `APIError`:
+
+```
+data: {"error":{"message":"The provider failed during the stream","type":"provider_error","code":"provider_error"}}
+```
+
+**Usage.** LLMux always asks the provider for token usage, because that's what the stream is billed from. The client sees the final usage chunk only if it asked for it with `"stream_options": {"include_usage": true}`; otherwise that chunk is dropped, since its empty `choices` breaks clients that read `chunk.choices[0]`.
+
+**Billing.** Each stream is charged exactly once, however it ends:
+
+| How the stream ends | What is charged |
+|---|---|
+| Finishes normally | The provider's reported usage |
+| Finishes, but the provider sent no usage | A count of the prompt and the streamed text |
+| The client hangs up, the provider fails, or the deadline passes | A count of what was streamed until then |
+| Nothing was streamed yet | Nothing: the hold is released |
+
+The count uses jtokkit's `o200k_base` tokenizer for every model, so for non-OpenAI models it's an estimate. It never exceeds the request's reservation, so the budget guarantee still holds.
+
+**Deadline.** A stream can run for at most `llmux.stream-timeout` in total. After that it ends with a `timeout` error event, and what was streamed is charged. The deadline must be shorter than `llmux.reservation-ttl`, or a long stream's hold could expire while it runs; LLMux refuses to start otherwise.
+
+| Setting | Default |
+|---|---|
+| `llmux.stream-timeout` | `4m` |
+| `llmux.reservation-ttl` | `5m` |
+
+Limits to know: if a provider sends no usage, or the stream is cut off, the count can be slightly below what the provider bills (its chat template adds tokens LLMux can't see). Events split over several `data:` lines aren't supported; OpenAI, Ollama and Azure always send one line per event.
 
 ## Changing a key's limits
 
@@ -167,6 +202,16 @@ curl -i http://localhost:8080/v1/chat/completions \
 
 `-i` shows the `x-ratelimit-*`, `x-llmux-budget-remaining` and `x-request-id` headers. Asking for `qwen2.5:0.5b` with this key returns `403`.
 
+To stream the answer instead, add `"stream":true`. `-N` stops curl from buffering, so the chunks appear as they arrive:
+
+```bash
+curl -N http://localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer $KEY" -H "$JSON" \
+  -d '{"model":"llama3.2:1b","stream":true,"messages":[{"role":"user","content":"Count from 1 to 20"}]}'
+```
+
+On Windows, run this in Git Bash, or call `curl.exe` explicitly: in PowerShell, `curl` is an alias for `Invoke-WebRequest`, which waits for the whole response.
+
 **5. See the rate limit**
 
 Create a second key with `"rpmLimit":2` (as in step 3) and call it three times in a row. The first two return `200`; the third returns `429` with a `Retry-After` header. The counters are visible in Redis, and the key disappears when the window ends:
@@ -229,6 +274,18 @@ The only change from calling OpenAI directly:
 client = OpenAI(base_url="http://localhost:8080/v1", api_key="sk-llmux-...")
 ```
 
+To see streaming:
+
+```bash
+python demo/stream.py
+```
+
+The tokens print as they're generated, followed by the token usage. Run it again and press Ctrl+C halfway: the key is still charged, for the tokens streamed until then, and its hold is released:
+
+```bash
+docker compose exec redis redis-cli HGETALL "budget:{1}"   # use the key's id; reserved is back to 0
+```
+
 **9. Change routing without a restart**
 
 ```bash
@@ -261,11 +318,13 @@ Docker must be running, but the Compose stack doesn't need to be: Testcontainers
 
 Budget tests against a real Redis cover reserving, `402`, settling, releasing, a crashed call's hold being released after its TTL, expired reservations being released only once, and a changed limit reaching Redis.
 
+Streaming tests run LLMux on a real port against a WireMock provider: a stream with usage, a stream without it, a client that hangs up halfway, a stream that passes its deadline, and a provider that fails before the first chunk. Each one checks both what the client receives and what the key is charged.
+
 ## API
 
 | Method | Path | Who | Description |
 |---|---|---|---|
-| POST | `/v1/chat/completions` | Virtual key | OpenAI-compatible chat (non-streaming for now) |
+| POST | `/v1/chat/completions` | Virtual key | OpenAI-compatible chat; `"stream": true` streams it |
 | POST | `/api/admin/teams` | Admin key | Create a team |
 | POST | `/api/keys` | Admin key | Create a key; the raw key is returned once |
 | PUT | `/api/keys/{id}` | Admin key | Change a key's budget, RPM and TPM |
@@ -293,6 +352,13 @@ Every response, errors included, carries an `x-request-id`. The gateway's log li
 | 429 | `request_too_large` | The request alone needs more tokens than the key's TPM limit |
 | 500 | `pricing_not_configured` | The model's provider has no price yet; an admin must add one |
 
+On a stream that has already started, two more errors can arrive as a final event instead of a status code:
+
+| `type` | When |
+|---|---|
+| `provider_error` | The provider failed or closed the connection mid-stream |
+| `timeout` | The stream ran longer than `llmux.stream-timeout` |
+
 ## Roadmap
 
 - [x] v0.1: OpenAI-compatible proxy to Ollama
@@ -300,7 +366,8 @@ Every response, errors included, carries an `x-request-id`. The gateway's log li
 - [x] v0.3: Per-key RPM/TPM rate limits (Redis + Lua)
 - [x] v0.4: Reserve-and-settle budget engine (Redis + Lua)
 - [x] v0.5: Budget proven under 100 parallel requests, limits editable through the API
-- [ ] v0.7: SSE streaming and multi-provider fallback with circuit breakers
+- [x] v0.6: SSE streaming on virtual threads; every stream billed exactly once, even when cut off
+- [ ] v0.7: Multi-provider fallback with circuit breakers
 - [ ] v0.8: Kafka usage pipeline into PostgreSQL
 - [ ] v1.0: Docker image, load test results
 - [ ] v2.0: Admin, team and user web UI
