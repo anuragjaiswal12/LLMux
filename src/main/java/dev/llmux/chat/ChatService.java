@@ -47,6 +47,31 @@ public class ChatService {
     }
 
     public ChatResult chat(VirtualKey virtualKey, ChatRequest incoming){
+        PreparedCall preparedCall = prepare(virtualKey, incoming);
+
+        ChatResponse response;
+        try{
+            response = preparedCall.route().provider().chat(preparedCall.upstreamRequest());
+        } catch (RuntimeException ex){
+            // No usage to charge: give the whole hold back, then let the error reach the client
+            release(preparedCall);
+            throw ex;
+        }
+
+        long budgetRemaining = settle(preparedCall, response.usage());
+        return new ChatResult(
+                response.withModel(preparedCall.request().model()),
+                preparedCall.rateLimits(),
+                budgetRemaining
+        );
+    }
+
+    /**
+     * Every check that can still reject the request with a normal HTTP status, then the rate
+     * limit and the budget hold. A stream must call this before its first byte: after that,
+     * the 200 has already been sent.
+     */
+    public PreparedCall prepare(VirtualKey virtualKey, ChatRequest incoming){
         // One max_tokens for the TPM estimate, the budget reservation and the upstream call
         ChatRequest request = incoming.withDefaultMaxTokens(TokenEstimator.DEFAULT_MAX_TOKENS);
 
@@ -57,6 +82,7 @@ public class ChatService {
                     "This key is not allowed to use the model '" + request.model() + "'"
             );
         }
+
         List<Route> routes = registry.routes(request.model());
         if (routes.isEmpty()){
             throw new GatewayException(
@@ -73,28 +99,26 @@ public class ChatService {
                         HttpStatus.INTERNAL_SERVER_ERROR,
                         "pricing_not_configured",
                         "The model '" + request.model() + "' has no price for provider '"
-                        + route.providerCode() + "'. Ask an admin to add one."
+                                + route.providerCode() + "'. Ask an admin to add one."
                 ));
 
         long estimatedTokens = tokenEstimator.estimate(request);
         RateLimitStatus rateLimits = rateLimiter.check(virtualKey, estimatedTokens);
         Reservation reservation = budgetService.reserve(virtualKey, costCalculator.reservationCost(price, request));
-
-
-        ChatResponse response;
-        try{
-            response = route.provider().chat(request.withModel(route.providerModelName()));
-        } catch (RuntimeException ex){
-            // No usage to charge: give the whole hold back, then let the error reach the client
-            budgetService.release(reservation);
-            throw ex;
-        }
-
-        long budgetRemaining = settle(reservation, price, response.usage(), estimatedTokens);
-        return new ChatResult(response.withModel(request.model()), rateLimits, budgetRemaining);
+        return new PreparedCall(
+                request,
+                route,
+                price,
+                rateLimits,
+                reservation,
+                estimatedTokens
+        );
     }
 
-    private long settle(Reservation reservation, Price price, Usage usage, long estimatedTokens){
+    /** Replaces the hold with the real cost and corrects TPM. Returns the budget left. */
+    public long settle(PreparedCall preparedCall, Usage usage){
+        Reservation reservation = preparedCall.reservation();
+
         if(usage == null || usage.promptTokens() == null || usage.completionTokens() == null){
             // The real cost is unknown: charge the worst case we reserved, never less
             log.warn("Provider response has no usage; charging the full reservation {}", reservation.id());
@@ -104,8 +128,13 @@ public class ChatService {
         long promptTokens = usage.promptTokens();
         long completionTokens = usage.completionTokens();
 
-        long actualCost = costCalculator.cost(price, promptTokens, completionTokens);
-        long tokenCorrection = promptTokens + completionTokens - estimatedTokens;
+        long actualCost = costCalculator.cost(preparedCall.price(), promptTokens, completionTokens);
+        long tokenCorrection = promptTokens + completionTokens - preparedCall.estimatedTokens();
         return budgetService.settle(reservation, actualCost, tokenCorrection);
+    }
+
+    /** The call failed before any usage: give the whole hold back. */
+    public void release(PreparedCall preparedCall){
+        budgetService.release(preparedCall.reservation());
     }
 }

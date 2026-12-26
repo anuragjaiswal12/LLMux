@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 // A short TTL through the real property, so the test also proves the config reaches the bean
-@TestPropertySource(properties = "llmux.reservation-ttl=2s")
+@TestPropertySource(properties = {"llmux.reservation-ttl=2s", "llmux.stream-timeout=1s"})
 public class BudgetCrashTest extends IntegrationTest {
 
     @Autowired

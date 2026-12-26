@@ -70,7 +70,7 @@ public class BudgetService {
                     headers
             );
         }
-        return new Reservation(virtualKey.id(), id, costMicros);
+        return new Reservation(virtualKey.id(), id, costMicros, remaining);
     }
 
     /** Releases the hold, charges what the call really cost, corrects TPM. Returns the budget left. */

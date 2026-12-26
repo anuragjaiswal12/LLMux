@@ -17,6 +17,9 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+  threads:
+    virtual:
+      enabled: true
 
 server:
   port: 8080
@@ -40,3 +43,5 @@ llmux:
   key-prefix: ${LLMUX_KEY_PREFIX:llmux}
   # Longer than the provider read timeout (120 s), so a slow call's hold is never released early
   reservation-ttl: 5m
+  # Shorter than reservation-ttl: a stream's hold must outlive the stream
+  stream-timeout: 4m

@@ -52,6 +52,43 @@ public class ChatRequestTest {
         ).isEqualTo(50);
     }
 
+    @Test
+    void aStreamAlwaysAsksTheProviderForUsage(){
+        ChatRequest fromClient = jsonMapper.readValue("""
+                {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true}
+                """, ChatRequest.class);
+        String json = jsonMapper.writeValueAsString(fromClient.forUpstream("provider-name"));
+
+        assertThat(json)
+                .contains("\"model\":\"provider-name\"")
+                .contains("\"stream_options\":{\"include_usage\":true}");
+    }
+
+    @Test
+    void aNormalCallNeverSendsStreamOptions(){
+        ChatRequest fromClient = jsonMapper.readValue("""
+                {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "stream_options": {"include_usage": true}}
+                """, ChatRequest.class);
+        String json = jsonMapper.writeValueAsString(fromClient.forUpstream("m"));
+
+        assertThat(json).doesNotContain("stream_options");
+    }
+
+    @Test
+    void readsWhetherTheClientWantsUsage(){
+        ChatRequest withUsage = jsonMapper.readValue("""
+                {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true,
+                "stream_options": {"include_usage": true, "include_obfuscation": false}}
+                """, ChatRequest.class);
+        ChatRequest withoutUsage = jsonMapper.readValue("""
+                {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": true}
+                """, ChatRequest.class);
+
+        assertThat(withUsage.clientWantsUsage()).isTrue();
+        assertThat(withoutUsage.clientWantsUsage()).isFalse();
+    }
+
     private static ChatRequest request(Integer maxTokens){
         return new ChatRequest(
                 "m",
@@ -60,7 +97,8 @@ public class ChatRequestTest {
                 ),
                 null,
                 maxTokens,
-                null
+                null,
+                null    // streamOptions
         );
     }
 }
