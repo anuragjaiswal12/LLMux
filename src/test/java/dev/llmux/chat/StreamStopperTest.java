@@ -72,6 +72,6 @@ public class StreamStopperTest {
         stopper.timeOut();
 
         assertThat(task.isCancelled()).isTrue();
-        assertThat(stopper.timedOut()).isTrue();
+        assertThat(stopper.wasTimedOut()).isTrue();
     }
 }

@@ -40,7 +40,7 @@ public class StreamStopper {
         stop();
     }
 
-    synchronized boolean timedOut(){
+    synchronized boolean wasTimedOut(){
         return timedOut;
     }
 }

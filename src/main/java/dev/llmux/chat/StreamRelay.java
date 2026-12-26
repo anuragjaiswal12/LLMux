@@ -25,7 +25,6 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 @Component
 public class StreamRelay {
@@ -99,7 +98,7 @@ public class StreamRelay {
 
         // The deadline only stops the stream thread. That thread still bills and sends the timeout
         // event itself, so billing and the stream's ending each happen in exactly one place.
-        ScheduledFuture<?> deadline = taskScheduler.schedule(streamStopper::timedOut, Instant.now().plus(streamTimeout));
+        ScheduledFuture<?> deadline = taskScheduler.schedule(streamStopper::timeOut, Instant.now().plus(streamTimeout));
         emitter.onCompletion(() -> deadline.cancel(false));         // finished in time: drop the timer
         emitter.onError(ex -> streamStopper.stop());             // the container noticed the client has gone
 
@@ -149,7 +148,7 @@ public class StreamRelay {
 
         if(failure == null){
             end(emitter, "[DONE]");
-        } else if(streamStopper.timedOut()){
+        } else if(streamStopper.wasTimedOut()){
             log.warn("Stream from {} passed its {} deadline", preparedCall.route().providerCode(), streamTimeout);
             end(emitter, error("timeout", "The stream took longer than " + streamTimeout));
         } else {
