@@ -30,6 +30,13 @@ services:
       test: [ "CMD", "redis-cli", "ping" ]
       interval: 5s
       retries: 10
+  wiremock:
+    image: wiremock/wiremock:3.13.2     # same version as the test dependency
+    container_name: llmux-wiremock
+    ports:
+      - "8089:8080"                     # 8089 matches base_url in R__dev_providers.sql
+    volumes:
+      - ./wiremock:/home/wiremock
 
 volumes:
   ollama-data:
