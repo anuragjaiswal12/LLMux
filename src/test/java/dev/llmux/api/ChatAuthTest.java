@@ -11,6 +11,7 @@ import dev.llmux.chat.StreamRelay;
 import dev.llmux.key.VirtualKey;
 import dev.llmux.key.VirtualKeyService;
 import dev.llmux.provider.LlmProvider;
+import dev.llmux.provider.ProviderException;
 import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
@@ -33,6 +34,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.*;
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -237,20 +239,40 @@ public class ChatAuthTest {
         // RuntimeExceptions, which the same catch handles
         LlmProvider failing = mock(LlmProvider.class);
         when(failing.chat(any()))
-                .thenThrow(new GatewayException(
-                        HttpStatus.BAD_GATEWAY,
-                        "provider_error",
-                        "Provider is down"
+                .thenThrow(new ProviderException(
+                        ProviderException.Kind.RETRY,
+                        "http://internal-host refused",
+                        null
                 ));
         givenKey(activeKey());
         givenRoute(failing);
         givenRateLimitPasses();
         when(budgetService.reserve(any(), anyLong())).thenReturn(RESERVATION);
 
-        callWithKey().andExpect(status().isBadGateway());
+        callWithKey()
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.error.type").value("provider_error"))
+                .andExpect(content().string(not(containsString("internal-host"))));
 
         verify(budgetService).release(RESERVATION);
         verify(budgetService, never()).settle(any(), anyLong(), anyLong());
+    }
+
+    @Test
+    void aRequestTheProviderRejectsIs400WithItsReason() throws Exception{
+        LlmProvider rejecting = mock(LlmProvider.class);
+        when(rejecting.chat(any()))
+                .thenThrow(new ProviderException(ProviderException.Kind.BAD_REQUEST, "context too long", null));
+        givenKey(activeKey());
+        givenRoute(rejecting);
+        givenRateLimitPasses();
+        when(budgetService.reserve(any(), anyLong())).thenReturn(RESERVATION);
+
+        callWithKey()
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.type").value("invalid_request_error"))
+                .andExpect(jsonPath("$.error.message").value(containsString("context too long")));
+        verify(budgetService).release(RESERVATION);
     }
 
     @Test
