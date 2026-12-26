@@ -72,6 +72,15 @@
 			<version>1.1.0</version>
 		</dependency>
 
+		<!-- Sprint 6: a fake provider for streaming tests. The standalone jar shades its own
+		     Jetty and Jackson, so nothing clashes with Tomcat or Jackson 3. -->
+		<dependency>
+			<groupId>org.wiremock</groupId>
+			<artifactId>wiremock-standalone</artifactId>
+			<version>3.13.2</version>
+			<scope>test</scope>
+		</dependency>
+
 		<dependency>
 			<groupId>org.springframework.boot</groupId>
 			<artifactId>spring-boot-starter-actuator-test</artifactId>
