@@ -8,18 +8,25 @@ import dev.llmux.budget.BudgetService;
 import dev.llmux.budget.CostCalculator;
 import dev.llmux.budget.Reservation;
 import dev.llmux.key.VirtualKey;
+import dev.llmux.provider.ProviderException;
 import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
 import dev.llmux.routing.Price;
+import dev.llmux.routing.PricedRoute;
 import dev.llmux.routing.Route;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 @Service
 public class ChatService {
@@ -31,36 +38,43 @@ public class ChatService {
     private final RateLimiter rateLimiter;
     private final CostCalculator costCalculator;
     private final BudgetService budgetService;
+    private final Duration fallbackWindow;
 
     public ChatService(
             ModelRegistry registry,
             TokenEstimator tokenEstimator,
             RateLimiter rateLimiter,
             CostCalculator costCalculator,
-            BudgetService budgetService
+            BudgetService budgetService,
+            @Value("${llmux.fallback-window}") Duration fallbackWindow
     ){
         this.registry = registry;
         this.tokenEstimator = tokenEstimator;
         this.rateLimiter = rateLimiter;
         this.costCalculator = costCalculator;
         this.budgetService = budgetService;
+        this.fallbackWindow =  fallbackWindow;
     }
+
+    /** The response, and the route that produced it. */
+    private record Answer(PricedRoute pricedRoute, ChatResponse response) {}
 
     public ChatResult chat(VirtualKey virtualKey, ChatRequest incoming){
         PreparedCall preparedCall = prepare(virtualKey, incoming);
 
-        ChatResponse response;
+        Answer answer;
         try{
-            response = preparedCall.route().provider().chat(preparedCall.upstreamRequest());
+            answer = callProviders(preparedCall);
         } catch (RuntimeException ex){
             // No usage to charge: give the whole hold back, then let the error reach the client
             release(preparedCall);
             throw ex;
         }
 
-        long budgetRemaining = settle(preparedCall, response.usage());
+        long budgetRemaining = settle(preparedCall, answer.pricedRoute(), answer.response().usage());
         return new ChatResult(
-                response.withModel(preparedCall.request().model()),
+                answer.response().withModel(preparedCall.request().model()),
+                answer.pricedRoute().route().providerCode(),
                 preparedCall.rateLimits(),
                 budgetRemaining
         );
@@ -83,32 +97,20 @@ public class ChatService {
             );
         }
 
-        List<Route> routes = registry.routes(request.model());
-        if (routes.isEmpty()){
-            throw new GatewayException(
-                    HttpStatus.BAD_REQUEST,
-                    "model_not_found",
-                    "The model '" + request.model() + "' does not exist or has no active provider"
-            );
-        }
+        List<PricedRoute> routes = pricedRoutes(request.model());
 
-        Route route = routes.getFirst();
-        // No price means no way to know the cost, so the request can't be budgeted: fail closed
-        Price price = registry.currentPrice(route.providerId(), route.modelId())
-                .orElseThrow(() -> new GatewayException(
-                        HttpStatus.INTERNAL_SERVER_ERROR,
-                        "pricing_not_configured",
-                        "The model '" + request.model() + "' has no price for provider '"
-                                + route.providerCode() + "'. Ask an admin to add one."
-                ));
+        // Any route may end up answering, so hold enough for the most expensive one
+        long worstCaseCost = 0;
+        for(PricedRoute pricedRoute : routes){
+            worstCaseCost =  Math.max(worstCaseCost, costCalculator.reservationCost(pricedRoute.price(), request));
+        }
 
         long estimatedTokens = tokenEstimator.estimate(request);
         RateLimitStatus rateLimits = rateLimiter.check(virtualKey, estimatedTokens);
-        Reservation reservation = budgetService.reserve(virtualKey, costCalculator.reservationCost(price, request));
+        Reservation reservation = budgetService.reserve(virtualKey, worstCaseCost);
         return new PreparedCall(
                 request,
-                route,
-                price,
+                routes,
                 rateLimits,
                 reservation,
                 estimatedTokens
@@ -116,7 +118,7 @@ public class ChatService {
     }
 
     /** Replaces the hold with the real cost and corrects TPM. Returns the budget left. */
-    public long settle(PreparedCall preparedCall, Usage usage){
+    public long settle(PreparedCall preparedCall, PricedRoute answeredBy, Usage usage){
         Reservation reservation = preparedCall.reservation();
 
         if(usage == null || usage.promptTokens() == null || usage.completionTokens() == null){
@@ -128,7 +130,7 @@ public class ChatService {
         long promptTokens = usage.promptTokens();
         long completionTokens = usage.completionTokens();
 
-        long actualCost = costCalculator.cost(preparedCall.price(), promptTokens, completionTokens);
+        long actualCost = costCalculator.cost(answeredBy.price(), promptTokens, completionTokens);
         long tokenCorrection = promptTokens + completionTokens - preparedCall.estimatedTokens();
         return budgetService.settle(reservation, actualCost, tokenCorrection);
     }
@@ -136,5 +138,64 @@ public class ChatService {
     /** The call failed before any usage: give the whole hold back. */
     public void release(PreparedCall preparedCall){
         budgetService.release(preparedCall.reservation());
+    }
+
+    /** Tries each route in priority order until one answers. */
+    private Answer callProviders(PreparedCall preparedCall){
+        Instant lastStart = Instant.now().plus(fallbackWindow);
+        ProviderException lastFailure = null;
+
+        for(PricedRoute pricedRoute : preparedCall.routes()){
+            if(lastFailure != null && Instant.now().isAfter(lastStart)){
+                log.warn("Fallback window of {} is over; not trying more providers", fallbackWindow);
+                break;
+            }
+
+            Route route = pricedRoute.route();
+            try{
+                ChatResponse response = route.provider().chat(preparedCall.upstreamRequest(route));
+                return new Answer(pricedRoute, response);
+            } catch(ProviderException ex){
+                if(ex.kind() == ProviderException.Kind.BAD_REQUEST){
+                    throw ex;       // every provider would reject it too
+                }
+                log.warn("Provider {} failed for {}: {}", route.providerCode(), route.modelName(), ex.getMessage());
+                lastFailure = ex;
+            }
+        }
+        throw lastFailure;       // never null: there is always at least one route
+    }
+
+    /** The model's active routes that have a price, in priority order. */
+    private List<PricedRoute> pricedRoutes(String model){
+        List<Route> routes = registry.routes(model);
+        if(routes.isEmpty()){
+            throw new GatewayException(
+                    HttpStatus.BAD_REQUEST,
+                    "model_not_found",
+                    "The model '" + model + "' does not exist or has no active provider"
+            );
+        }
+
+        List<PricedRoute> pricedRoutes = new ArrayList<>();
+        for(Route route : routes){
+            Optional<Price> price = registry.currentPrice(route.providerId(), route.modelId());
+            if(price.isPresent()){
+                pricedRoutes.add(new PricedRoute(route, price.get()));
+            } else{
+                log.warn("Skipping provider {} for {}: no price configured", route.providerCode(), model);
+            }
+        }
+
+        // No price means no way to know the cost, so the request can't be budgeted: fail closed
+        if(pricedRoutes.isEmpty()){
+            throw new GatewayException(
+                    HttpStatus.INTERNAL_SERVER_ERROR,
+                    "pricing_not_configured",
+                    "The model '" + model + "' has no price for any provider. Ask an admin to add one."
+            );
+        }
+
+        return List.copyOf(pricedRoutes);
     }
 }

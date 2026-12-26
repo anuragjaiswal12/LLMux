@@ -45,3 +45,5 @@ llmux:
   reservation-ttl: 5m
   # Shorter than reservation-ttl: a stream's hold must outlive the stream
   stream-timeout: 4m
+  # No new provider call starts after this. Plus one full call (125 s), it must stay below reservation-ttl
+  fallback-window: 2m

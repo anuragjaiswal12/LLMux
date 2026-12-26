@@ -6,6 +6,7 @@ import dev.llmux.api.error.ErrorResponse;
 import dev.llmux.budget.BudgetService;
 import dev.llmux.key.VirtualKey;
 import dev.llmux.ratelimit.TokenCounter;
+import dev.llmux.routing.PricedRoute;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -118,6 +119,7 @@ public class StreamRelay {
             SseEmitter emitter,
             StreamStopper streamStopper
     ){
+        PricedRoute pricedRoute = preparedCall.routes().getFirst();
         StreamState streamState = new StreamState(
                 jsonMapper,
                 preparedCall.request().model(),
@@ -126,11 +128,11 @@ public class StreamRelay {
 
         RuntimeException failure = null;
         try{
-            preparedCall
+            pricedRoute
                     .route()
                     .provider()
                     .stream(
-                            preparedCall.upstreamRequest(),
+                            preparedCall.upstreamRequest(pricedRoute.route()),
                             payload -> {
                                 String chunk = streamState.process(payload);
                                 if(chunk != null){
@@ -144,21 +146,21 @@ public class StreamRelay {
         }
 
         streamStopper.startBilling();
-        bill(preparedCall, streamState);        // exactly once, however the stream ended
+        bill(preparedCall, pricedRoute, streamState);        // exactly once, however the stream ended
 
         if(failure == null){
             end(emitter, "[DONE]");
         } else if(streamStopper.wasTimedOut()){
-            log.warn("Stream from {} passed its {} deadline", preparedCall.route().providerCode(), streamTimeout);
+            log.warn("Stream from {} passed its {} deadline", pricedRoute.route().providerCode(), streamTimeout);
             end(emitter, error("timeout", "The stream took longer than " + streamTimeout));
         } else {
-            log.warn("Stream from {} ended early: {}", preparedCall.route().providerCode(), failure.toString());
+            log.warn("Stream from {} ended early: {}", pricedRoute.route().providerCode(), failure.toString());
             end(emitter, error("provider_error", "The provider failed during the stream"));
         }
     }
 
     /** Nothing if the provider never answered; otherwise its usage, or our count of what was streamed. */
-    private void bill(PreparedCall preparedCall, StreamState streamState){
+    private void bill(PreparedCall preparedCall, PricedRoute pricedRoute, StreamState streamState){
         try{
             if(!streamState.started()){
                 // Refused, an error status, or stopped before the first chunk: nothing was streamed
@@ -176,7 +178,7 @@ public class StreamRelay {
                         usage.completionTokens()
                 );
             }
-            chatService.settle(preparedCall, usage);
+            chatService.settle(preparedCall, pricedRoute, usage);
         } catch(RuntimeException ex){
             // Redis unreachable: the hold is released when its TTL passes, and this stream goes uncharged
             log.error("Could not bill reservation {}: {}", preparedCall.reservation().id(), ex.toString());

@@ -163,6 +163,7 @@ public class ChatAuthTest {
                 .andExpect(jsonPath("$.model").value("llama3.2:1b"))
                 .andExpect(header().string("x-ratelimit-remaining-requests", "99"))
                 .andExpect(header().string("x-llmux-budget-remaining", "12345"))
+                .andExpect(header().string("x-llmux-provider", "ollama"))
                 .andExpect(header().exists("x-request-id"));
 
         // No usage in the response: charge the whole hold
