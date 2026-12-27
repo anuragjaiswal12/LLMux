@@ -44,6 +44,12 @@ public class ApiExceptionHandler {
             // The client has to fix this one, so it needs the provider's reason
             return ResponseEntity.badRequest().body(ErrorResponse.of("invalid_request_error", ex.getMessage()));
         }
+        if(ex.kind() == ProviderException.Kind.CIRCUIT_OPEN){
+            // Nothing was called: every provider for this model is known to be down
+            return ResponseEntity
+                    .status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(ErrorResponse.of("provider_unavailable", "No provider is available right now. Please try again shortly."));
+        }
         // Details (internal URLs, a provider's 401 text) go to the log only
         log.warn("Provider call failed: {}", ex.getMessage());
         return ResponseEntity

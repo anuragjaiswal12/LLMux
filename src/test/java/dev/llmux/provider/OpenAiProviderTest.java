@@ -87,7 +87,7 @@ public class OpenAiProviderTest {
     }
 
     @Test
-    void aTimeoutIsRetry(){
+    void aTimeoutHasItsOwnKind(){
         server.stubFor(
                 post(anyUrl())
                         .willReturn(
@@ -96,7 +96,7 @@ public class OpenAiProviderTest {
                                         .withFixedDelay(2000)
                         )
         );
-        assertChatFailsWith(Kind.RETRY);
+        assertChatFailsWith(Kind.TIMEOUT);
     }
 
     @Test

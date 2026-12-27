@@ -9,6 +9,7 @@ import dev.llmux.budget.CostCalculator;
 import dev.llmux.budget.Reservation;
 import dev.llmux.key.VirtualKey;
 import dev.llmux.provider.ProviderException;
+import dev.llmux.provider.ProviderGuard;
 import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
@@ -38,6 +39,7 @@ public class ChatService {
     private final RateLimiter rateLimiter;
     private final CostCalculator costCalculator;
     private final BudgetService budgetService;
+    private final ProviderGuard providerGuard;
     private final Duration fallbackWindow;
 
     public ChatService(
@@ -46,6 +48,7 @@ public class ChatService {
             RateLimiter rateLimiter,
             CostCalculator costCalculator,
             BudgetService budgetService,
+            ProviderGuard providerGuard,
             @Value("${llmux.fallback-window}") Duration fallbackWindow
     ){
         this.registry = registry;
@@ -53,6 +56,7 @@ public class ChatService {
         this.rateLimiter = rateLimiter;
         this.costCalculator = costCalculator;
         this.budgetService = budgetService;
+        this.providerGuard = providerGuard;
         this.fallbackWindow =  fallbackWindow;
     }
 
@@ -153,14 +157,21 @@ public class ChatService {
 
             Route route = pricedRoute.route();
             try{
-                ChatResponse response = route.provider().chat(preparedCall.upstreamRequest(route));
+                ChatResponse response = providerGuard.call(
+                        route.providerCode(),
+                        lastStart,
+                        () -> route.provider().chat(preparedCall.upstreamRequest(route))
+                );
                 return new Answer(pricedRoute, response);
             } catch(ProviderException ex){
                 if(ex.kind() == ProviderException.Kind.BAD_REQUEST){
                     throw ex;       // every provider would reject it too
                 }
                 log.warn("Provider {} failed for {}: {}", route.providerCode(), route.modelName(), ex.getMessage());
-                lastFailure = ex;
+                // A real failure says more than a skipped provider: only "all skipped" ends as CIRCUIT_OPEN
+                if(lastFailure == null || ex.kind() != ProviderException.Kind.CIRCUIT_OPEN){
+                    lastFailure = ex;
+                }
             }
         }
         throw lastFailure;       // never null: there is always at least one route

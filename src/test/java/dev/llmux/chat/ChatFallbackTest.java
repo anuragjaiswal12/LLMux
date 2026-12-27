@@ -11,6 +11,7 @@ import dev.llmux.key.VirtualKey;
 import dev.llmux.provider.LlmProvider;
 import dev.llmux.provider.ProviderException;
 import dev.llmux.provider.ProviderException.Kind;
+import dev.llmux.provider.ProviderGuard;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
@@ -60,6 +61,14 @@ public class ChatFallbackTest {
             100,
             null,
             null
+    );
+    private final ProviderGuard providerGuard = new ProviderGuard(
+            2,
+            Duration.ofMillis(1),
+            Duration.ofSeconds(10),
+            5,
+            50,
+            Duration.ofSeconds(30)
     );
     private final ModelRegistry registry = mock(ModelRegistry.class);
     private final RateLimiter rateLimiter = mock(RateLimiter.class);
@@ -178,6 +187,29 @@ public class ChatFallbackTest {
         verify(budgetService).release(HOLD);
     }
 
+    @Test
+    void whenEveryBreakerIsOpenNoProviderIsCalled(){
+        when(first.chat(any())).thenThrow(failure(Kind.RETRY));
+        when(second.chat(any())).thenThrow(failure(Kind.RETRY));
+        ChatService service = service(Duration.ofMinutes(2));
+
+        for(int i = 0; i < 5; i++){
+            assertThatThrownBy(() ->
+                    service.chat(VIRTUAL_KEY, CHAT_REQUEST)
+            ).isInstanceOf(ProviderException.class);
+        }
+        assertThatThrownBy(() ->
+                service.chat(VIRTUAL_KEY, CHAT_REQUEST)
+        ).isInstanceOfSatisfying(
+                ProviderException.class,
+                ex -> assertThat(ex.kind()).isEqualTo(Kind.CIRCUIT_OPEN)
+        );
+
+        verify(first, times(10)).chat(any());       // 5 requests × 2 attempts; the 6th never got through
+        verify(second, times(10)).chat(any());
+        verify(budgetService, times(6)).release(HOLD);
+    }
+
     private ChatService service(Duration fallbackWindow){
         return new ChatService(
                 registry,
@@ -185,6 +217,7 @@ public class ChatFallbackTest {
                 rateLimiter,
                 costCalculator,
                 budgetService,
+                providerGuard,
                 fallbackWindow
         );
     }

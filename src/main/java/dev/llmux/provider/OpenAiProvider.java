@@ -17,6 +17,7 @@ import tools.jackson.databind.json.JsonMapper;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.function.Consumer;
 
@@ -117,8 +118,11 @@ public class OpenAiProvider implements LlmProvider{
             String message = "Provider returned " + status + ": " + errorMessage(responseException.getResponseBodyAsString());
             return new ProviderException(kindOf(status), message, ex);
         }
+        if(ex.getCause() instanceof HttpTimeoutException){
+            return new ProviderException(Kind.TIMEOUT, "Provider timed out: " + ex.getMessage(), ex);
+        }
         if(ex instanceof ResourceAccessException){
-            // Timeout, connection refused, connection cut
+            // Connection refused, connection cut
             return new ProviderException(Kind.RETRY, "Provider unreachable: " + ex.getMessage(), ex);
         }
         // A 200 whose body isn't a chat response

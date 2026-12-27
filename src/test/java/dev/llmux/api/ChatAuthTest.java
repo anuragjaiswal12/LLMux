@@ -12,6 +12,7 @@ import dev.llmux.key.VirtualKey;
 import dev.llmux.key.VirtualKeyService;
 import dev.llmux.provider.LlmProvider;
 import dev.llmux.provider.ProviderException;
+import dev.llmux.provider.ProviderGuard;
 import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
@@ -40,7 +41,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@Import({ChatService.class, TokenEstimator.class, CostCalculator.class})      // the real service, so the allowlist check is tested too, real estimator: plain logic
+@Import({ChatService.class, TokenEstimator.class, CostCalculator.class, ProviderGuard.class})      // the real service, so the allowlist check is tested too, real estimator: plain logic
 @WebMvcTest(ChatController.class)
 public class ChatAuthTest {
 
