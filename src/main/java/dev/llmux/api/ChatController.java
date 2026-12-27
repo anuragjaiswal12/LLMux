@@ -20,9 +20,6 @@ public class ChatController {
     private final ChatService chatService;
     private final StreamRelay streamRelay;
 
-    /** Which provider answered. */
-    public static final String PROVIDER_HEADER = "x-llmux-provider";
-
     public ChatController(ChatService chatService, StreamRelay streamRelay){
         this.chatService = chatService;
         this.streamRelay = streamRelay;
@@ -39,7 +36,7 @@ public class ChatController {
                 .ok()
                 .headers(result.rateLimitStatus().toHeaders())
                 .header(BudgetService.REMAINING_HEADER, String.valueOf(result.budgetRemainingMicros()))
-                .header(PROVIDER_HEADER, result.providerCode())
+                .header(ChatService.PROVIDER_HEADER, result.providerCode())
                 .body(result.response());
     }
 }

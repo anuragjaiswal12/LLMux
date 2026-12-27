@@ -28,11 +28,15 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Function;
 
 @Service
 public class ChatService {
 
     private static final Logger log = LoggerFactory.getLogger(ChatService.class);
+
+    /** Which provider answered. */
+    public static final String PROVIDER_HEADER = "x-llmux-provider";
 
     private final ModelRegistry registry;
     private final TokenEstimator tokenEstimator;
@@ -68,7 +72,15 @@ public class ChatService {
 
         Answer answer;
         try{
-            answer = callProviders(preparedCall);
+            answer = tryRoutes(preparedCall, pricedRoute -> {
+                Route route = pricedRoute.route();
+                return new Answer(
+                        pricedRoute,
+                        route
+                                .provider()
+                                .chat(preparedCall.upstreamRequest(route))
+                );
+            });
         } catch (RuntimeException ex){
             // No usage to charge: give the whole hold back, then let the error reach the client
             release(preparedCall);
@@ -144,8 +156,8 @@ public class ChatService {
         budgetService.release(preparedCall.reservation());
     }
 
-    /** Tries each route in priority order until one answers. */
-    private Answer callProviders(PreparedCall preparedCall){
+    /** Runs the call on each route in priority order until one succeeds. Used by streams too. */
+    <T> T tryRoutes(PreparedCall preparedCall, Function<PricedRoute, T> call){
         Instant lastStart = Instant.now().plus(fallbackWindow);
         ProviderException lastFailure = null;
 
@@ -156,25 +168,21 @@ public class ChatService {
             }
 
             Route route = pricedRoute.route();
-            try{
-                ChatResponse response = providerGuard.call(
-                        route.providerCode(),
-                        lastStart,
-                        () -> route.provider().chat(preparedCall.upstreamRequest(route))
-                );
-                return new Answer(pricedRoute, response);
+            try {
+                return providerGuard.call(route.providerCode(), lastStart, () -> call.apply(pricedRoute));
             } catch(ProviderException ex){
-                if(ex.kind() == ProviderException.Kind.BAD_REQUEST){
-                    throw ex;       // every provider would reject it too
+                if(ex.kind() == ProviderException.Kind.BAD_REQUEST
+                        || ex.kind() == ProviderException.Kind.BROKEN_STREAM){
+                    throw ex;   // another provider can't help
                 }
                 log.warn("Provider {} failed for {}: {}", route.providerCode(), route.modelName(), ex.getMessage());
                 // A real failure says more than a skipped provider: only "all skipped" ends as CIRCUIT_OPEN
-                if(lastFailure == null || ex.kind() != ProviderException.Kind.CIRCUIT_OPEN){
+                if(lastFailure == null || ex.kind() == ProviderException.Kind.CIRCUIT_OPEN){
                     lastFailure = ex;
                 }
             }
         }
-        throw lastFailure;       // never null: there is always at least one route
+        throw lastFailure;      // never null: there is always at least one route
     }
 
     /** The model's active routes that have a price, in priority order. */

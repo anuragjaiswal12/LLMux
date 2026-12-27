@@ -104,6 +104,8 @@ public class ProviderGuard {
     /** Only these mean the provider itself is unhealthy. */
     private static boolean isProviderFailure(Throwable ex){
         return ex instanceof ProviderException failure
-                && (failure.kind() == Kind.RETRY || failure.kind() == Kind.TIMEOUT);
+                && (failure.kind() == Kind.RETRY
+                || failure.kind() == Kind.TIMEOUT
+                || failure.kind() == Kind.BROKEN_STREAM);
     }
 }

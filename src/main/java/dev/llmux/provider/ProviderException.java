@@ -9,7 +9,8 @@ public class ProviderException extends RuntimeException{
         TIMEOUT,        // too slow: another wait here costs too much, try another provider
         NEXT_ROUTE,     // 429, bad provider key, unknown model there: try another provider
         BAD_REQUEST,    // the client's request is wrong: every provider would reject it
-        CIRCUIT_OPEN    // not called at all: its breaker is open
+        CIRCUIT_OPEN,    // not called at all: its breaker is open
+        BROKEN_STREAM   // failed after the first chunk: too late to retry or switch provider
     }
 
     private final Kind kind;

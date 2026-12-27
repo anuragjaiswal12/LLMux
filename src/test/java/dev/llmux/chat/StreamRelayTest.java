@@ -40,13 +40,16 @@ import java.util.List;
 // A real server: MockMvc can't show chunks arriving over time or a client hanging up.
 // A 2 s stream timeout, so the timeout test doesn't take 4 minutes.
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-@TestPropertySource(properties = "llmux.stream-timeout=2s")
+@TestPropertySource(properties = {"llmux.stream-timeout=2s", "llmux.circuit-breaker.min-calls=1000"})
 public class StreamRelayTest extends IntegrationTest {
 
     private static final String MODEL = "stream-test-model";
 
     private static final String BODY = """
             {"model": "stream-test-model", "stream": true, "messages": [{"role": "user", "content": "hi"}]}""";
+
+    private static final String PRIMARY = "/v1/chat/completions";
+    private static final String BACKUP = "/backup/v1/chat/completions";
 
     // The request as prepare() sees it (max_tokens defaulted), to work out what a count charges
     private static final ChatRequest PREPARED = new ChatRequest(
@@ -127,6 +130,32 @@ public class StreamRelayTest extends IntegrationTest {
                 """)
                 .param("model", MODEL)
                 .update();
+
+        // A second route on the same WireMock server under /backup, at 3 and 6 micro-USD per token
+        jdbcClient.sql("""
+                INSERT INTO providers (code, display_name, auth_scheme, config)
+                VALUES ('ollama', 'Backup (test)', 'BEARER_TOKEN', CAST(:config AS jsonb))
+                ON CONFLICT (code) DO UPDATE SET config = EXCLUDED.config, is_active = TRUE
+                """)
+                .param("config", "{\"base_url\": \"http://localhost:" + provider.port() + "/backup/v1\"}")
+                .update();
+        jdbcClient.sql("""
+                INSERT INTO model_routes (model_id, provider_id, provider_model_name, priority)
+                SELECT m.id, p.id, 'upstream-model', 2 FROM models m, providers p
+                WHERE m.name = :model AND p.code = 'ollama'
+                ON CONFLICT (model_id, priority) DO NOTHING
+                """)
+                .param("model", MODEL)
+                .update();
+        jdbcClient.sql("""
+                INSERT INTO pricing (provider_id, model_id, input_micros_per_million, output_micros_per_million, effective_from)
+                SELECT p.id, m.id, 3000000, 6000000, TIMESTAMPTZ '2026-01-01 00:00:00+00' FROM models m, providers p
+                WHERE m.name = :model AND p.code = 'ollama'
+                ON CONFLICT (provider_id, model_id, effective_from) DO NOTHING
+                """)
+                .param("model", MODEL)
+                .update();
+
         modelRegistry.reload();
         // A fresh key per test, so each test starts with its own empty budget in Redis
         long teamId = teamService.create("stream-" + System.nanoTime()).id();
@@ -211,7 +240,68 @@ public class StreamRelayTest extends IntegrationTest {
 
         HttpResponse<String> response = httpClient.send(request(), HttpResponse.BodyHandlers.ofString());
 
+        assertThat(response.statusCode()).isEqualTo(502);       // a real status: no headers were sent yet
         assertThat(response.body()).contains("provider_error");
+        assertThat(budget("spent")).isZero();
+        assertThat(budget("reserved")).isZero();
+    }
+
+    @Test
+    void fallsBackBeforeTheFirstChunk() throws Exception{
+        provider.stubFor(post(urlEqualTo(PRIMARY)).willReturn(aResponse().withStatus(503)));
+        givenBackupStreams(sse(chunk("Hello"), USAGE));
+
+        HttpResponse<String> response = httpClient.send(request(), HttpResponse.BodyHandlers.ofString());
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.headers().firstValue("x-llmux-provider")).hasValue("ollama");
+        assertThat(response.body()).contains("Hello").doesNotContain("error");
+        assertThat(response.body().trim()).endsWith("[DONE]");
+        provider.verify(2, postRequestedFor(urlEqualTo(PRIMARY)));      // the call and one retry
+        assertThat(budget("spent")).isEqualTo(10 * 3 + 5 * 6);          // the backup's price
+        assertThat(budget("reserved")).isZero();
+    }
+
+    @Test
+    void neverSwitchesProviderAfterTheFirstChunk() throws Exception{
+        givenProviderStreams("data: " + chunk("Hello") + "\n\n");       // cut off: no [DONE]
+        givenBackupStreams(sse(chunk("Different"), USAGE));
+
+        HttpResponse<String> response = httpClient.send(request(), HttpResponse.BodyHandlers.ofString());
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.body())
+                .contains("Hello", "provider_error")
+                .doesNotContain("Different", "[DONE]");
+        provider.verify(1, postRequestedFor(urlEqualTo(PRIMARY)));      // not retried either
+        provider.verify(0, postRequestedFor(urlEqualTo(BACKUP)));
+        assertThat(budget("spent")).isPositive();
+        assertThat(budget("reserved")).isZero();
+    }
+
+    @Test
+    void aRejectedStreamIsA400() throws Exception{
+        provider.stubFor(post(urlEqualTo(PRIMARY)).willReturn(
+                aResponse().withStatus(400).withBody("{\"error\":{\"message\":\"context too long\"}}")
+        ));
+
+        HttpResponse<String> response = httpClient.send(request(), HttpResponse.BodyHandlers.ofString());
+
+        assertThat(response.statusCode()).isEqualTo(400);
+        assertThat(response.body()).contains("context too long");
+        provider.verify(0, postRequestedFor(urlEqualTo(BACKUP)));
+        assertThat(budget("reserved")).isZero();
+    }
+
+    @Test
+    void noFirstChunkBeforeTheDeadlineIsA504() throws Exception{
+        provider.stubFor(post(urlEqualTo(PRIMARY)).willReturn(aResponse().withStatus(200).withFixedDelay(5000)));
+
+        HttpResponse<String> response = httpClient.send(request(), HttpResponse.BodyHandlers.ofString());
+
+        assertThat(response.statusCode()).isEqualTo(504);
+        assertThat(response.body()).contains("\"type\":\"timeout\"");
+        provider.verify(0, postRequestedFor(urlEqualTo(BACKUP)));       // out of time: don't start another
         assertThat(budget("spent")).isZero();
         assertThat(budget("reserved")).isZero();
     }
@@ -290,5 +380,11 @@ public class StreamRelayTest extends IntegrationTest {
 
     private static long cost(Usage usage){
         return usage.promptTokens() + 2L * usage.completionTokens();
+    }
+
+    private void givenBackupStreams(String body){
+        provider.stubFor(post(urlEqualTo(BACKUP)).willReturn(
+                aResponse().withHeader("Content-Type", "text/event-stream").withBody(body)
+        ));
     }
 }

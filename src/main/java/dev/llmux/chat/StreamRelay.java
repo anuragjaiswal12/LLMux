@@ -3,15 +3,19 @@ package dev.llmux.chat;
 import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.api.dto.Usage;
 import dev.llmux.api.error.ErrorResponse;
+import dev.llmux.api.error.GatewayException;
 import dev.llmux.budget.BudgetService;
 import dev.llmux.key.VirtualKey;
+import dev.llmux.provider.ProviderException;
 import dev.llmux.ratelimit.TokenCounter;
 import dev.llmux.routing.PricedRoute;
+import dev.llmux.routing.Route;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.scheduling.TaskScheduler;
 import org.springframework.stereotype.Component;
@@ -23,9 +27,7 @@ import java.io.UncheckedIOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Map;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.*;
 
 @Component
 public class StreamRelay {
@@ -71,6 +73,8 @@ public class StreamRelay {
         // so a timeout event could never be sent from there. Our own deadline below replaces it.
         SseEmitter emitter = new SseEmitter(-1L);
         StreamStopper streamStopper = new StreamStopper();
+        // Completed by the stream thread: with the route on its first chunk, or with the error if none answers
+        CompletableFuture<PricedRoute> answered = new CompletableFuture<>();
         Map<String, String> mdc = MDC.getCopyOfContextMap();    // MDC is per thread: hand the request id over
 
         try{
@@ -80,13 +84,15 @@ public class StreamRelay {
                         MDC.setContextMap(mdc);
                     }
                     try{
-                        relay(preparedCall, emitter, streamStopper);
+                        relay(preparedCall, emitter, streamStopper, answered);
                     } catch(RuntimeException ex){
                         // submit() keeps a task's exception in its Future, which nobody reads: log it here.
                         // And end the stream: with no emitter timeout, nothing else would.
                         log.error("Stream crashed", ex);
                         end(emitter, error("api_error", "The stream failed inside LLMux"));
                     } finally {
+                        // Does nothing if already completed. Otherwise the request thread would wait forever.
+                        answered.completeExceptionally(new IllegalStateException("The stream ended without an answer"));
                         MDC.clear();
                     }
                 })
@@ -100,6 +106,20 @@ public class StreamRelay {
         // The deadline only stops the stream thread. That thread still bills and sends the timeout
         // event itself, so billing and the stream's ending each happen in exactly one place.
         ScheduledFuture<?> deadline = taskScheduler.schedule(streamStopper::timeOut, Instant.now().plus(streamTimeout));
+
+        PricedRoute answeredBy;
+        try{
+            // Wait for the first chunk before sending any headers, so a failure here is a real 4xx/5xx.
+            // Cheap: this is a virtual thread.
+            answeredBy = answered.join();
+        } catch(CompletionException ex){
+            deadline.cancel(false);
+            if(ex.getCause() instanceof RuntimeException cause){
+                throw cause;        // ApiExceptionHandler turns it into the response
+            }
+            throw ex;
+        }
+
         emitter.onCompletion(() -> deadline.cancel(false));         // finished in time: drop the timer
         emitter.onError(ex -> streamStopper.stop());             // the container noticed the client has gone
 
@@ -109,17 +129,18 @@ public class StreamRelay {
                 .header(BudgetService.REMAINING_HEADER, String.valueOf(
                         preparedCall.reservation().remainingMicros()
                 ))
+                .header(ChatService.PROVIDER_HEADER, answeredBy.route().providerCode())
                 .header(HttpHeaders.CACHE_CONTROL, "no-cache")
                 .header("X-Accel-Buffering", "no")     // tells nginx to pass each event straight on
-                .body(emitter);
+                .body(emitter);     // chunks sent before this point were kept, and go out first
     }
 
     private void relay(
             PreparedCall preparedCall,
             SseEmitter emitter,
-            StreamStopper streamStopper
+            StreamStopper streamStopper,
+            CompletableFuture<PricedRoute> answered
     ){
-        PricedRoute pricedRoute = preparedCall.routes().getFirst();
         StreamState streamState = new StreamState(
                 jsonMapper,
                 preparedCall.request().model(),
@@ -128,34 +149,85 @@ public class StreamRelay {
 
         RuntimeException failure = null;
         try{
-            pricedRoute
-                    .route()
-                    .provider()
-                    .stream(
-                            preparedCall.upstreamRequest(pricedRoute.route()),
-                            payload -> {
-                                String chunk = streamState.process(payload);
-                                if(chunk != null){
-                                    send(emitter, chunk);
-                                }
-                            }
-                    );
+            chatService.tryRoutes(preparedCall, pricedRoute -> {
+                streamFrom(pricedRoute, preparedCall, streamState, emitter, streamStopper, answered);
+                return null;
+            });
         } catch(RuntimeException ex){
             // A provider error, a failed send (client gone), or a stop from the timeout or disconnect callback
             failure = ex;
         }
 
         streamStopper.startBilling();
-        bill(preparedCall, pricedRoute, streamState);        // exactly once, however the stream ended
+        PricedRoute answeredBy = answered.getNow(null);     // null if no provider sent anything
+        bill(preparedCall, answeredBy, streamState);        // exactly once, however the stream ended
+
+        if(answeredBy == null){
+            // No headers sent yet: the request thread returns this as a normal error response
+            answered.completeExceptionally(streamStopper.wasTimedOut()
+                    ? new GatewayException(
+                            HttpStatus.GATEWAY_TIMEOUT,
+                            "timeout",
+                            "No answer within " + streamTimeout
+                    ): failure
+            );
+            return;
+        }
+
+        String provideCode = answeredBy.route().providerCode();
 
         if(failure == null){
             end(emitter, "[DONE]");
         } else if(streamStopper.wasTimedOut()){
-            log.warn("Stream from {} passed its {} deadline", pricedRoute.route().providerCode(), streamTimeout);
+            log.warn("Stream from {} passed its {} deadline", provideCode, streamTimeout);
             end(emitter, error("timeout", "The stream took longer than " + streamTimeout));
         } else {
-            log.warn("Stream from {} ended early: {}", pricedRoute.route().providerCode(), failure.toString());
+            log.warn("Stream from {} ended early: {}", provideCode, failure.toString());
             end(emitter, error("provider_error", "The provider failed during the stream"));
+        }
+    }
+
+    /** One attempt on one route. Reports the route as the answer on its first chunk. */
+    private void streamFrom(
+            PricedRoute pricedRoute,
+            PreparedCall preparedCall,
+            StreamState streamState,
+            SseEmitter emitter,
+            StreamStopper streamStopper,
+            CompletableFuture<PricedRoute> answered
+    ){
+        if(streamStopper.wasStopped()){
+            throw new CancellationException("Stopped before calling the provider");
+        }
+
+        Route route = pricedRoute.route();
+        try{
+            route
+                    .provider()
+                    .stream(
+                            preparedCall.upstreamRequest(route),
+                            payload -> {
+                                answered.complete(pricedRoute);     // only the first call does anything
+                                String chunk = streamState.process(payload);
+                                if(chunk != null){
+                                    send(emitter, chunk);
+                                }
+                            }
+                    );
+            answered.complete(pricedRoute);     // a stream that finished without a single chunk
+        } catch(ProviderException ex){
+            if(streamStopper.wasStopped()){
+                // Our own interrupt looks like a network error: don't retry it or blame the provider
+                throw new CancellationException("Stopped by LLMux");
+            }
+            if(streamState.started()){
+                throw new ProviderException(
+                        ProviderException.Kind.BROKEN_STREAM,
+                        ex.getMessage(),
+                        ex
+                );
+            }
+            throw ex;       // nothing sent yet: retry and fallback are still safe
         }
     }
 
