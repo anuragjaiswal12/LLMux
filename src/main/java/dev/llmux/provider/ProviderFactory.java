@@ -33,7 +33,7 @@ public class ProviderFactory {
         // TODO Sprint 9: decrypt encryptedSecret with SecretCipher
         String secret = row.encryptedSecret();
         return switch (row.code()){
-            case "openai", "ollama", "wiremock" -> new OpenAiProvider(config.baseUrl(), secret, requestFactory);
+            case "openai", "ollama", "wiremock" -> new OpenAiProvider(config.baseUrl(), secret, requestFactory, jsonMapper);
             default -> throw new IllegalArgumentException("No adapter for provider code: " + row.code());
         };
     }

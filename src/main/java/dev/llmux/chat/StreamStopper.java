@@ -12,6 +12,7 @@ public class StreamStopper {
     private Future<?> task;
     private boolean billing;
     private boolean timedOut;
+    private boolean stopped;
 
     synchronized void attach(Future<?> task){
         this.task = task;
@@ -19,6 +20,7 @@ public class StreamStopper {
 
     /** From the timeout and disconnect callbacks: interrupts the blocked read, unless billing has begun. */
     synchronized void stop(){
+        stopped = true;
         if(task != null && !billing){
             task.cancel(true);
         }
@@ -42,5 +44,10 @@ public class StreamStopper {
 
     synchronized boolean wasTimedOut(){
         return timedOut;
+    }
+
+    /** Whether LLMux ended this stream itself, by deadline or disconnect. Then it's not the provider's failure. */
+    synchronized boolean wasStopped(){
+        return stopped;
     }
 }

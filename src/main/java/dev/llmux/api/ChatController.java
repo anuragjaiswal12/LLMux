@@ -36,6 +36,7 @@ public class ChatController {
                 .ok()
                 .headers(result.rateLimitStatus().toHeaders())
                 .header(BudgetService.REMAINING_HEADER, String.valueOf(result.budgetRemainingMicros()))
+                .header(ChatService.PROVIDER_HEADER, result.providerCode())
                 .body(result.response());
     }
 }

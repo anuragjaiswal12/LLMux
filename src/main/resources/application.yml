@@ -45,3 +45,14 @@ llmux:
   reservation-ttl: 5m
   # Shorter than reservation-ttl: a stream's hold must outlive the stream
   stream-timeout: 4m
+  # No new provider call starts after this. Longer than one timeout (120 s), so a hung provider still
+  # leaves time for the next one. Plus one full call (125 s), it must stay below reservation-ttl.
+  fallback-window: 150s
+  retry:
+    max-attempts: 2         # the first call plus one retry
+    backoff: 200ms
+  circuit-breaker:
+    window: 10s
+    min-calls: 5            # fewer calls than this never open it
+    failure-rate: 50        # percent
+    open-for: 30s

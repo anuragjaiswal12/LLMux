@@ -4,7 +4,10 @@ import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.budget.Reservation;
 import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.routing.Price;
+import dev.llmux.routing.PricedRoute;
 import dev.llmux.routing.Route;
+
+import java.util.List;
 
 /**
  * A request that passed every check and holds its budget, ready for the provider call.
@@ -12,14 +15,13 @@ import dev.llmux.routing.Route;
  */
 public record PreparedCall(
         ChatRequest request,        // max_tokens already defaulted
-        Route route,
-        Price price,
+        List<PricedRoute> routes,   // priority order, never empty
         RateLimitStatus rateLimits,
-        Reservation reservation,
+        Reservation reservation,    // covers the most expensive route
         long estimatedTokens
 ) {
     /** What goes upstream: the provider's own name for the model. */
-    public ChatRequest upstreamRequest(){
+    public ChatRequest upstreamRequest(Route route){
         return request.forUpstream(route.providerModelName());
     }
 }

@@ -11,6 +11,8 @@ import dev.llmux.chat.StreamRelay;
 import dev.llmux.key.VirtualKey;
 import dev.llmux.key.VirtualKeyService;
 import dev.llmux.provider.LlmProvider;
+import dev.llmux.provider.ProviderException;
+import dev.llmux.provider.ProviderGuard;
 import dev.llmux.ratelimit.RateLimitStatus;
 import dev.llmux.ratelimit.RateLimiter;
 import dev.llmux.ratelimit.TokenEstimator;
@@ -33,12 +35,13 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.*;
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
-@Import({ChatService.class, TokenEstimator.class, CostCalculator.class})      // the real service, so the allowlist check is tested too, real estimator: plain logic
+@Import({ChatService.class, TokenEstimator.class, CostCalculator.class, ProviderGuard.class})      // the real service, so the allowlist check is tested too, real estimator: plain logic
 @WebMvcTest(ChatController.class)
 public class ChatAuthTest {
 
@@ -161,6 +164,7 @@ public class ChatAuthTest {
                 .andExpect(jsonPath("$.model").value("llama3.2:1b"))
                 .andExpect(header().string("x-ratelimit-remaining-requests", "99"))
                 .andExpect(header().string("x-llmux-budget-remaining", "12345"))
+                .andExpect(header().string("x-llmux-provider", "ollama"))
                 .andExpect(header().exists("x-request-id"));
 
         // No usage in the response: charge the whole hold
@@ -237,20 +241,40 @@ public class ChatAuthTest {
         // RuntimeExceptions, which the same catch handles
         LlmProvider failing = mock(LlmProvider.class);
         when(failing.chat(any()))
-                .thenThrow(new GatewayException(
-                        HttpStatus.BAD_GATEWAY,
-                        "provider_error",
-                        "Provider is down"
+                .thenThrow(new ProviderException(
+                        ProviderException.Kind.RETRY,
+                        "http://internal-host refused",
+                        null
                 ));
         givenKey(activeKey());
         givenRoute(failing);
         givenRateLimitPasses();
         when(budgetService.reserve(any(), anyLong())).thenReturn(RESERVATION);
 
-        callWithKey().andExpect(status().isBadGateway());
+        callWithKey()
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.error.type").value("provider_error"))
+                .andExpect(content().string(not(containsString("internal-host"))));
 
         verify(budgetService).release(RESERVATION);
         verify(budgetService, never()).settle(any(), anyLong(), anyLong());
+    }
+
+    @Test
+    void aRequestTheProviderRejectsIs400WithItsReason() throws Exception{
+        LlmProvider rejecting = mock(LlmProvider.class);
+        when(rejecting.chat(any()))
+                .thenThrow(new ProviderException(ProviderException.Kind.BAD_REQUEST, "context too long", null));
+        givenKey(activeKey());
+        givenRoute(rejecting);
+        givenRateLimitPasses();
+        when(budgetService.reserve(any(), anyLong())).thenReturn(RESERVATION);
+
+        callWithKey()
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.type").value("invalid_request_error"))
+                .andExpect(jsonPath("$.error.message").value(containsString("context too long")));
+        verify(budgetService).release(RESERVATION);
     }
 
     @Test
