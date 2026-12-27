@@ -5,7 +5,8 @@ Self-hosted, OpenAI-compatible LLM gateway in Java 21 and Spring Boot.
 Teams call LLMux exactly like the OpenAI API. LLMux forwards each request to an LLM provider and returns the answer in the OpenAI format, so any OpenAI SDK works by changing only `base_url`.
 
 > **Status: in development.** Providers, models and routes live in PostgreSQL and are reloaded every 30 seconds, so routing changes need no restart. Every `/v1` request needs a virtual API key, and each key has its own requests-per-minute and tokens-per-minute limits and a spending budget that it cannot go over. An admin can change a key's limits through the API, and they apply to its next request. Responses can be streamed token by token, and every stream is billed for what it actually used, even when the client hangs up halfway.
-> Coming next: provider fallback and usage tracking.
+> When a provider fails, the same model is answered by the next provider in its route list, and a circuit breaker stops LLMux from calling a provider that is down.
+> Coming next: usage tracking.
 
 ## Tech stack
 
@@ -13,7 +14,8 @@ Teams call LLMux exactly like the OpenAI API. LLMux forwards each request to an 
 - PostgreSQL with Flyway migrations, accessed through `JdbcClient`
 - Redis for rate-limit counters and budgets, updated atomically by Lua scripts
 - jtokkit to count streamed tokens when a provider doesn't report usage
-- Ollama for free local models
+- Resilience4j for retries and one circuit breaker per provider
+- Ollama for free local models; WireMock as a provider that always fails, to show the fallback
 - Docker Compose for local infrastructure; Testcontainers and WireMock for integration tests
 
 ## How routing works
@@ -27,10 +29,45 @@ Client ──► LLMux ──► ModelRegistry (in memory) ──► provider ad
 
 - **Providers** hold connection settings as JSON (`base_url`, ...) and an auth scheme.
 - **Models** are the names clients send, such as `llama3.2:1b`.
-- **Routes** map a model to a provider, with a priority and the provider's own model name.
-- **Pricing** is versioned: a price change is a new row, and history is never overwritten. Prices are in micro-USD per million tokens (`2500000` = $2.50 per 1M). A model with no price is refused, because its cost can't be budgeted.
+- **Routes** map a model to a provider, with a priority and the provider's own model name. A model can have several, tried in priority order (see [Provider fallback](#provider-fallback)).
+- **Pricing** is versioned: a price change is a new row, and history is never overwritten. Prices are in micro-USD per million tokens (`2500000` = $2.50 per 1M). A route with no price is skipped, and a model with no priced route is refused, because its cost can't be budgeted.
 
 Requests never query the database for routing; they read an in-memory snapshot.
+
+## Provider fallback
+
+LLMux tries a model's routes in priority order until one answers. The client doesn't notice, except for a header that says which provider it was:
+
+```
+x-llmux-provider: ollama
+```
+
+What happens next depends on the failure:
+
+| Failure | Retried on the same provider | Next provider tried | Counts against the breaker |
+|---|---|---|---|
+| 5xx, 408, connection failure | Once, after 200 ms | Yes | Yes |
+| Timeout | No, it has already cost too much time | Yes | Yes |
+| 429, 401, 403, 404 | No | Yes | No, the provider is up |
+| 400, 413, 422 | No | No: returned to the client | No |
+
+**Circuit breaker.** Each provider has its own. Once at least 5 requests in 10 seconds have reached a provider and half or more of them failed, LLMux skips it for 30 seconds, then lets one trial request through. If that succeeds, the breaker closes; if it fails, the provider is skipped for another 30 seconds. A request that succeeds on its retry counts as one success.
+
+**Budget.** The hold covers the most expensive route, because any of them may end up answering. The key pays the price of the provider that did.
+
+**Streams** can switch provider only before the first chunk. After that the client already has part of an answer, and another provider would start a different one, so a failure ends the stream with an error event.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `llmux.fallback-window` | `150s` | No new provider call starts after this |
+| `llmux.retry.max-attempts` | `2` | The first call plus one retry |
+| `llmux.retry.backoff` | `200ms` | Wait before the retry |
+| `llmux.circuit-breaker.window` | `10s` | How far back failures count |
+| `llmux.circuit-breaker.min-calls` | `5` | Fewer calls than this never open the breaker |
+| `llmux.circuit-breaker.failure-rate` | `50` | Percent of failed calls that opens it |
+| `llmux.circuit-breaker.open-for` | `30s` | How long the provider is skipped |
+
+Limits to know: breakers are per LLMux instance, not shared between instances. A provider that times out may still bill you for an answer that never arrived. A provider that sends headers but no chunks isn't replaced: the stream ends with `504` at its deadline.
 
 ## Virtual keys
 
@@ -78,8 +115,8 @@ Tip: the full `max_tokens` counts toward TPM until the reply arrives, so set it 
 
 Each key has a spending limit (`budgetLimitMicros`, in micro-USD: `5000000` = $5). LLMux guarantees a key can't spend more than that, even with many requests in flight at once. It works in two steps around every provider call:
 
-1. **Reserve.** Before the call, LLMux works out the most the request could cost: every prompt byte counted as a token (a token is always at least one byte) plus the full `max_tokens`, at the model's current price. A Lua script checks `spent + reserved + cost ≤ limit` and holds that amount, all in one atomic step. If it doesn't fit, the request gets `402 insufficient_quota` and never reaches the provider.
-2. **Settle.** After the call, the hold is removed and the real cost, from the provider's `usage`, is added to `spent`. If the call fails, the whole hold is given back. If a non-streaming response has no `usage`, the full hold is charged, because the real cost can't be known. Streams are billed by their own rules (see [Streaming](#streaming)).
+1. **Reserve.** Before the call, LLMux works out the most the request could cost: every prompt byte counted as a token (a token is always at least one byte) plus the full `max_tokens`, at the price of the model's most expensive route. A Lua script checks `spent + reserved + cost ≤ limit` and holds that amount, all in one atomic step. If it doesn't fit, the request gets `402 insufficient_quota` and never reaches the provider.
+2. **Settle.** After the call, the hold is removed and the real cost, from the provider's `usage`, is added to `spent` at the answering provider's price. If every provider fails, the whole hold is given back. If a non-streaming response has no `usage`, the full hold is charged, because the real cost can't be known. Streams are billed by their own rules (see [Streaming](#streaming)).
 
 If the gateway crashes between the two steps, the hold expires after `llmux.reservation-ttl` (5 minutes) and is released on the key's next request. Until then, that money can't be used.
 
@@ -103,13 +140,13 @@ Things to know:
 - **Reservations are worst case.** A request without `max_tokens` reserves for a 1024-token reply, even if the real reply is ten tokens. Near the end of a budget, that means `402` arrives while some money is left over: no request's worst case fits anymore. Setting `max_tokens` close to the reply you expect lets a key use more of its budget.
 - **`402`, not `429`.** OpenAI itself returns `429 insufficient_quota` when credit runs out, and the OpenAI SDKs retry 429s automatically. Retrying can't help when the budget is gone, so LLMux uses `402` and keeps OpenAI's `type`.
 - **Spend isn't saved to PostgreSQL yet.** Until the usage pipeline lands (v0.8), restarting Redis resets every key's spend.
-- **A call that outlives the TTL can overshoot.** If a provider call takes longer than `llmux.reservation-ttl`, its hold is released and other requests may spend that money; the slow call is still charged when it finishes, because the provider bills it either way. The TTL is set well above the provider timeout (120 s), so this only happens if the gateway stalls.
+- **A call that outlives the TTL can overshoot.** If a provider call takes longer than `llmux.reservation-ttl`, its hold is released and other requests may spend that money; the slow call is still charged when it finishes, because the provider bills it either way. The TTL is set well above the provider timeout (120 s), and no new provider call starts after `llmux.fallback-window`, so this only happens if the gateway stalls.
 
 ## Streaming
 
 Send `"stream": true` and LLMux forwards the provider's tokens as server-sent events the moment they arrive, in OpenAI's chunk format. The OpenAI SDKs work unchanged (`stream=True`).
 
-Every check (key, allowlist, model, price, rate limit, budget) runs before the first byte, so those failures are still normal `4xx` responses. Once the stream has started, the status is already `200`, so a later failure arrives as a final error event in OpenAI's error shape, which the OpenAI SDKs raise as `APIError`:
+Every check (key, allowlist, model, price, rate limit, budget) runs before the first byte, and LLMux waits for the provider's first chunk before it sends any headers. A failure up to that point is a normal `4xx` or `5xx` response. Once the stream has started, the status is already `200`, so a later failure arrives as a final error event in OpenAI's error shape, which the OpenAI SDKs raise as `APIError`:
 
 ```
 data: {"error":{"message":"The provider failed during the stream","type":"provider_error","code":"provider_error"}}
@@ -128,7 +165,7 @@ data: {"error":{"message":"The provider failed during the stream","type":"provid
 
 The count uses jtokkit's `o200k_base` tokenizer for every model, so for non-OpenAI models it's an estimate. It never exceeds the request's reservation, so the budget guarantee still holds.
 
-**Deadline.** A stream can run for at most `llmux.stream-timeout` in total. After that it ends with a `timeout` error event, and what was streamed is charged. The deadline must be shorter than `llmux.reservation-ttl`, or a long stream's hold could expire while it runs; LLMux refuses to start otherwise.
+**Deadline.** A stream can run for at most `llmux.stream-timeout` in total. After that it ends with a `timeout` error event, and what was streamed is charged. If no chunk has arrived by then, the response is a `504` and nothing is charged. The deadline must be shorter than `llmux.reservation-ttl`, or a long stream's hold could expire while it runs; LLMux refuses to start otherwise.
 
 | Setting | Default |
 |---|---|
@@ -152,7 +189,7 @@ The change applies to the key's next request, with no restart. LLMux writes Post
 
 **Requirements:** Java 21, Docker, Python 3 (for the demo)
 
-**1. Start PostgreSQL, Redis and Ollama, and pull the models**
+**1. Start PostgreSQL, Redis, Ollama and WireMock, and pull the models**
 
 ```bash
 docker compose up -d
@@ -166,7 +203,7 @@ docker compose exec ollama ollama pull qwen2.5:0.5b
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=dev
 ```
 
-On startup, Flyway creates the schema, and the `dev` profile seeds Ollama as a provider with routes for both models. Outside the `dev` profile, set `LLMUX_ADMIN_KEY` first.
+On startup, Flyway creates the schema, and the `dev` profile seeds two providers. `llama3.2:1b` goes to WireMock first, which always returns `503`, and falls back to Ollama; `qwen2.5:0.5b` goes straight to Ollama. Outside the `dev` profile, set `LLMUX_ADMIN_KEY` first.
 
 Check it's running (`db` and `redis` should be `UP`):
 
@@ -200,7 +237,7 @@ curl -i http://localhost:8080/v1/chat/completions \
   -d '{"model":"llama3.2:1b","messages":[{"role":"user","content":"Say hi"}],"max_tokens":50}'
 ```
 
-`-i` shows the `x-ratelimit-*`, `x-llmux-budget-remaining` and `x-request-id` headers. Asking for `qwen2.5:0.5b` with this key returns `403`.
+`-i` shows the `x-ratelimit-*`, `x-llmux-budget-remaining`, `x-llmux-provider` and `x-request-id` headers. The provider is `ollama`: WireMock was tried first and failed, which the LLMux log shows. After five such requests within 10 seconds, the log also shows WireMock's circuit breaker opening. Asking for `qwen2.5:0.5b` with this key returns `403`.
 
 To stream the answer instead, add `"stream":true`. `-N` stops curl from buffering, so the chunks appear as they arrive:
 
@@ -223,7 +260,7 @@ docker compose exec redis redis-cli TTL "rl:{2}"       # seconds left; -2 once t
 
 **6. See the budget run out**
 
-The `dev` profile gives both models made-up prices ($0.10 per 1M input tokens, $0.20 per 1M output tokens). Create a third key with a tiny budget, `"budgetLimitMicros":220` (as in step 3), set `KEY` to it, and send a few requests:
+The `dev` profile gives both models made-up prices: $0.10 per 1M input tokens and $0.20 per 1M output tokens on Ollama, and three times that on WireMock. Create a third key with a tiny budget, `"budgetLimitMicros":640` (as in step 3), set `KEY` to it, and send a few requests:
 
 ```bash
 for i in 1 2 3 4 5 6; do
@@ -233,7 +270,7 @@ for i in 1 2 3 4 5 6; do
 done
 ```
 
-The first few return `200`, then `402`. Each request reserves about 207 micros for a possible 1024-token reply but costs only a few, so the `402` arrives while most of the budget is still unspent (see [Budgets](#budgets)). Look at the numbers in Redis:
+The first few return `200`, then `402`. Each request reserves about 620 micros, for a possible 1024-token reply at WireMock's price, but costs only a few at Ollama's, so the `402` arrives while most of the budget is still unspent (see [Budgets](#budgets)). Look at the numbers in Redis:
 
 ```bash
 docker compose exec redis redis-cli HGETALL "budget:{3}"   # use the key's id
@@ -293,7 +330,7 @@ docker compose exec postgres psql -U llmux -d llmux \
   -c "update llmux.model_routes set is_active = false where provider_model_name = 'llama3.2:1b'"
 ```
 
-Within 30 seconds, requests for `llama3.2:1b` return 400. Set `is_active = true` to bring it back.
+This turns off both of the model's routes. Within 30 seconds, requests for `llama3.2:1b` return 400. Set `is_active = true` to bring it back.
 
 ### Reset the local database
 
@@ -318,7 +355,9 @@ Docker must be running, but the Compose stack doesn't need to be: Testcontainers
 
 Budget tests against a real Redis cover reserving, `402`, settling, releasing, a crashed call's hold being released after its TTL, expired reservations being released only once, and a changed limit reaching Redis.
 
-Streaming tests run LLMux on a real port against a WireMock provider: a stream with usage, a stream without it, a client that hangs up halfway, a stream that passes its deadline, and a provider that fails before the first chunk. Each one checks both what the client receives and what the key is charged.
+Streaming tests run LLMux on a real port against a WireMock provider: a stream with usage, a stream without it, a client that hangs up halfway, a stream that passes its deadline, a fallback before the first chunk, and a provider that breaks off after it. Each one checks both what the client receives and what the key is charged.
+
+Fallback tests cover which errors are retried, passed to the next provider or returned to the client, and which price is charged. One end-to-end test opens a breaker with five failures, reloads the routing table to prove the breaker survives it, then lets the provider recover and checks that it's used again.
 
 ## API
 
@@ -342,7 +381,7 @@ Every response, errors included, carries an `x-request-id`. The gateway's log li
 | Status | `type` | When |
 |---|---|---|
 | 400 | `model_not_found` | The model doesn't exist or has no active provider |
-| 400 | `invalid_request_error` | The request body failed validation (for example, `max_tokens` below 1) |
+| 400 | `invalid_request_error` | The request body failed validation (for example, `max_tokens` below 1), or the provider rejected the request; the message gives the reason |
 | 401 | `invalid_api_key` | Missing, unknown, revoked or expired virtual key |
 | 401 | `invalid_admin_key` | Missing or wrong admin key on `/api` |
 | 402 | `insufficient_quota` | The key's budget can't cover this request's worst-case cost |
@@ -350,7 +389,10 @@ Every response, errors included, carries an `x-request-id`. The gateway's log li
 | 404 | `key_not_found` | No key with that id (changing or revoking a key) |
 | 429 | `rate_limit_exceeded` | The key is over its RPM or TPM limit; `Retry-After` says when to retry |
 | 429 | `request_too_large` | The request alone needs more tokens than the key's TPM limit |
-| 500 | `pricing_not_configured` | The model's provider has no price yet; an admin must add one |
+| 500 | `pricing_not_configured` | None of the model's providers has a price yet; an admin must add one |
+| 502 | `provider_error` | Every provider for the model failed |
+| 503 | `provider_unavailable` | Every provider's circuit breaker is open, so nothing was called |
+| 504 | `timeout` | A stream got no first chunk within `llmux.stream-timeout` |
 
 On a stream that has already started, two more errors can arrive as a final event instead of a status code:
 
@@ -367,7 +409,7 @@ On a stream that has already started, two more errors can arrive as a final even
 - [x] v0.4: Reserve-and-settle budget engine (Redis + Lua)
 - [x] v0.5: Budget proven under 100 parallel requests, limits editable through the API
 - [x] v0.6: SSE streaming on virtual threads; every stream billed exactly once, even when cut off
-- [ ] v0.7: Multi-provider fallback with circuit breakers
+- [x] v0.7: Multi-provider fallback with retries and circuit breakers, for normal and streaming calls
 - [ ] v0.8: Kafka usage pipeline into PostgreSQL
 - [ ] v1.0: Docker image, load test results
 - [ ] v2.0: Admin, team and user web UI

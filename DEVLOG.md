@@ -456,3 +456,73 @@
   `mvn clean`, before drawing conclusions from behaviour that doesn't match the code. Name actions
   and flags so they can't be confused.
 - **Time:** planned 10 h; actual 6.5 h.
+
+## Sprint 7 (v0.7) — Provider fallback
+- **Shipped:**
+    - WireMock 3.13.2 in docker-compose on port 8089, with one stub that always returns 503: a
+      provider that fails on demand.
+    - `ProviderException` with a `Kind` that says what to do about a failure: retry, try the next
+      route, or give it back to the client. Each adapter translates its own errors, so the router
+      sees one type. Closes the Sprint 1 gap where a stopped Ollama returned a bare 500.
+    - `ChatService.tryRoutes()` walks a model's routes in priority order, for normal calls and
+      streams alike. One hold per request and exactly one settle or release, however many providers
+      were tried.
+    - The hold covers the most expensive route; the settle uses the answering provider's price.
+      Routes without a price are skipped, and only a model with none left fails.
+    - `ProviderGuard`: Resilience4j retry (2 attempts, 200 ms apart) inside one circuit breaker per
+      provider (at least 5 calls in 10 s, 50% failed → open for 30 s, then one trial call).
+    - `x-llmux-provider` says who answered. Failures are 400 with the provider's reason, 502 when
+      every provider failed, 503 when every breaker is open, and 504 for a stream with no first chunk.
+    - Streams fall back before the first chunk. The request thread now waits for that chunk before
+      it sends headers, so an early failure has a real status code instead of a 200 with an error
+      event inside.
+    - Dev seed: `llama3.2:1b` goes to WireMock, then Ollama. `DO UPDATE` on the routes, because
+      `DO NOTHING` would have kept the old Ollama row at priority 1.
+    - Tests: `OpenAiProviderTest` (which error becomes which kind), `ChatFallbackTest`,
+      `ProviderGuardTest`, four new streaming tests, and `BreakerEndToEndTest` with the real beans:
+      the breaker opens, survives a registry reload and closes again. 127 tests.
+- **Broke:**
+    - The first `fallback-window` was 2 min, the same as the provider read timeout. A provider that
+      hung used up the whole window, so the next one would never have been tried. All tests were
+      green, because the mocks fail instantly; it was found in review. Fix: 150 s, and timeouts are
+      no longer retried on the same provider.
+      Lesson: check time limits against each other, not one at a time.
+    - Also found in review: a 200 with an empty body caused a `NullPointerException` at
+      `response.usage()`, outside the `try`, so the hold stayed until its TTL. The adapter now
+      rejects an empty body.
+    - 39 tests failed with `NoClassDefFoundError` for classes this sprint never touched:
+      `target/classes` was emptied while Maven was running the tests.
+      Lesson: stop the app before `mvn clean`, and don't build in the IDE during a Maven run.
+    - `BreakerEndToEndTest` failed with `"this.jdbcClient" is null`. The class didn't extend
+      `IntegrationTest`, so Spring never started; the missing Spring banner in the log showed it.
+- **Decisions:**
+    - Retry inside the breaker, not around it: a call that recovers on its second attempt is one
+      success, and an open breaker is never retried.
+    - The breaker opens at 50% failures, not the 100% in the plan. At 100%, one lucky success every
+      10 s keeps a mostly broken provider in use.
+    - 5xx, timeouts and broken streams count against the breaker. 429, 401 and 404 don't (the
+      provider is up), and neither do the client's own mistakes.
+    - Breakers live in `ProviderGuard`, not in the adapters: `ModelRegistry` rebuilds those every
+      30 s, which would wipe the failure counts.
+    - Two Resilience4j defaults overridden. Calls slower than 60 s count as "slow" and can open a
+      breaker, but long answers are normal for an LLM. And a half-open breaker lets 10 calls
+      through; one is enough to find out.
+    - The plain Resilience4j modules, not the Spring starter: no dependency on the Boot version, and
+      the whole setup is one readable class.
+    - No retry or fallback after a stream's first chunk: a second provider can't continue the text,
+      it would start a different answer.
+    - When LLMux stops a stream itself (deadline or disconnect), the interrupted call looks like a
+      network error. `StreamStopper.wasStopped()` tells them apart, so the provider isn't blamed and
+      the next one isn't called.
+    - If one provider really failed and another was skipped, the client gets the real failure: 502,
+      not 503.
+    - Provider details (internal URLs, a 401's text) go to the log only. A 400 is the exception,
+      because the client needs the reason to fix its request.
+    - Known gaps: breakers are per instance, so each one learns about an outage by itself. A
+      provider that times out may still bill for its answer. A provider that sends headers but never
+      a chunk isn't replaced; the stream ends with 504 at its deadline. When the half-open trial is
+      a stream, other requests keep using the fallback until it ends. The larger hold also makes a
+      bit more of a nearly empty budget unusable.
+- **Differently:** test slow failures as well as fast ones; an instant mock can't show a timing bug.
+  Write down every timeout in one place before adding another.
+- **Time:** planned 10.5 h; actual 6.5 h.
