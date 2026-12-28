@@ -37,6 +37,17 @@ services:
       - "8089:8080"                     # 8089 matches base_url in R__dev_providers.sql
     volumes:
       - ./wiremock:/home/wiremock
+  kafka:
+    image: apache/kafka:4.4.0           # one KRaft node, no ZooKeeper
+    container_name: llmux-kafka
+    ports:
+      - "9092:9092"
+    # No environment block on purpose: setting any KAFKA_* variable drops all the image's defaults
+    healthcheck:
+      test: [ "CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list" ]
+      interval: 10s
+      timeout: 10s
+      retries: 10
 
 volumes:
   ollama-data:
