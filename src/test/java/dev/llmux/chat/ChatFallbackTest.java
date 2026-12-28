@@ -210,6 +210,27 @@ public class ChatFallbackTest {
         verify(budgetService, times(6)).release(HOLD);
     }
 
+    @Test
+    void aRealFailureIsReportedOverASkippedProvider(){
+        // Five failures open the first provider's breaker; NEXT_ROUTE never opens the second's
+        when(first.chat(any())).thenThrow(failure(Kind.RETRY));
+        when(second.chat(any())).thenThrow(failure(Kind.NEXT_ROUTE));
+        ChatService chatService = service(Duration.ofMinutes(2));
+        for(int i = 0; i < 5; i++){
+            assertThatThrownBy(() ->
+                    chatService.chat(VIRTUAL_KEY, CHAT_REQUEST)
+            ).isInstanceOf(ProviderException.class);
+        }
+
+        // Now the first is skipped and the second really fails
+        assertThatThrownBy(() ->
+                chatService.chat(VIRTUAL_KEY, CHAT_REQUEST)
+        ).isInstanceOfSatisfying(
+                ProviderException.class,
+                ex -> assertThat(ex.kind()).isEqualTo(Kind.NEXT_ROUTE)
+        );
+    }
+
     private ChatService service(Duration fallbackWindow){
         return new ChatService(
                 registry,

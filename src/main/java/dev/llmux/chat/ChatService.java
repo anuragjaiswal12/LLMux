@@ -177,7 +177,7 @@ public class ChatService {
                 }
                 log.warn("Provider {} failed for {}: {}", route.providerCode(), route.modelName(), ex.getMessage());
                 // A real failure says more than a skipped provider: only "all skipped" ends as CIRCUIT_OPEN
-                if(lastFailure == null || ex.kind() == ProviderException.Kind.CIRCUIT_OPEN){
+                if(lastFailure == null || ex.kind() != ProviderException.Kind.CIRCUIT_OPEN){
                     lastFailure = ex;
                 }
             }
