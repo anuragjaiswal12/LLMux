@@ -22,6 +22,14 @@ spring:
       enabled: true
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    producer:
+      properties:
+      # How long send() may block a request when Kafka can't be reached. The default is 60 s.
+      "[max.block.ms]": 1000
+      # Give up on a queued event after this and log it. The default is 2 min.
+      "[delivery.timeout.ms]": 30000
+      # One attempt. Must be shorter than delivery.timeout.ms, or the producer won't start.
+      "[request.timeout.ms]": 10000
 
 server:
   port: 8080
