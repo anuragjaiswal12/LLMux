@@ -19,6 +19,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.TestPropertySource;
 
 import java.util.List;
+import java.util.UUID;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
@@ -97,7 +98,7 @@ public class BreakerEndToEndTest extends IntegrationTest {
     }
 
     private String providerFor(VirtualKey virtualKey){
-        return chatService.chat(virtualKey, CHAT_REQUEST).providerCode();
+        return chatService.chat(virtualKey, CHAT_REQUEST, UUID.randomUUID().toString()).providerCode();
     }
 
     private void givenRoute(String provideCode, String path, int priority){

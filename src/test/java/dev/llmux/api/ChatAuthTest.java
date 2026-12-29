@@ -19,6 +19,7 @@ import dev.llmux.ratelimit.TokenEstimator;
 import dev.llmux.routing.ModelRegistry;
 import dev.llmux.routing.Price;
 import dev.llmux.routing.Route;
+import dev.llmux.usage.UsagePublisher;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
@@ -65,6 +66,8 @@ public class ChatAuthTest {
     BudgetService budgetService;    // needs Redis, so mock it
     @MockitoBean
     StreamRelay streamRelay;
+    @MockitoBean
+    UsagePublisher usagePublisher;  // needs Kafka, so mock it
 
     @Test
     void missingKeyIs401() throws Exception{

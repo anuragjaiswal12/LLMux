@@ -27,11 +27,12 @@ public class ChatController {
 
     @PostMapping("/v1/chat/completions")
     public ResponseEntity<?> chat(@RequestAttribute(ApiKeyAuthFilter.KEY_ATTRIBUTE) VirtualKey virtualKey,
+                                             @RequestAttribute(RequestIdFilter.ATTRIBUTE) String requestId,
                                              @Valid @RequestBody ChatRequest request){
         if(request.streaming()){
-            return streamRelay.stream(virtualKey, request);
+            return streamRelay.stream(virtualKey, request, requestId);
         }
-        ChatResult result = chatService.chat(virtualKey, request);
+        ChatResult result = chatService.chat(virtualKey, request, requestId);
         return ResponseEntity
                 .ok()
                 .headers(result.rateLimitStatus().toHeaders())
