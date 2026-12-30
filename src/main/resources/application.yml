@@ -30,6 +30,12 @@ spring:
         "[delivery.timeout.ms]": 30000
         # One attempt. Must be shorter than delivery.timeout.ms, or the producer won't start.
         "[request.timeout.ms]": 10000
+    consumer:
+      group-id: llmux-usage
+      # A new group starts from the oldest event. The default, latest, would skip what's already waiting.
+      auto-offset-reset: earliest
+    listener:
+      concurrency: 3        # one thread per partition; more would sit idle
 
 server:
   port: 8080
