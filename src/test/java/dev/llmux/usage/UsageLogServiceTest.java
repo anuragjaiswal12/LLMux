@@ -11,9 +11,11 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.InstanceOfAssertFactories.FLOAT_ARRAY;
 import static org.awaitility.Awaitility.await;
 
 public class UsageLogServiceTest extends IntegrationTest {
@@ -84,6 +86,29 @@ public class UsageLogServiceTest extends IntegrationTest {
                 });
     }
 
+    @Test
+    void findReturnsOneKeysLogsInTheRangeNewestFirst(){
+        Instant start = Instant.parse("2026-12-01T10:00:00Z");
+        UsageEvent atStart = eventAt(start);
+        UsageEvent oneHourLater = eventAt(start.plus(Duration.ofHours(1)));
+        UsageEvent atEnd = eventAt(start.plus(Duration.ofHours(2)));
+
+        usageLogService.save(atStart);
+        usageLogService.save(oneHourLater);
+        usageLogService.save(atEnd);
+
+        assertThat(
+                usageLogService.find(
+                        keyId,
+                        start.atOffset(ZoneOffset.UTC),
+                        start.plus(Duration.ofHours(2)).atOffset(ZoneOffset.UTC),
+                        100
+                )
+        )
+                .extracting(UsageLog::requestId)
+                .containsExactly(oneHourLater.requestId(), atStart.requestId());            // atEnd is not included
+    }
+
     private UsageEvent event(
             String providerCode,
             String status,
@@ -104,6 +129,23 @@ public class UsageLogServiceTest extends IntegrationTest {
                 false,
                 100,
                 Instant.now()
+        );
+    }
+
+    private UsageEvent eventAt(Instant createdAt){
+        return new UsageEvent(
+                UUID.randomUUID().toString(),
+                keyId,
+                teamId,
+                "m",
+                "ollama",
+                UsageEvent.SUCCESS,
+                10,
+                5,
+                20,
+                false,
+                100,
+                createdAt
         );
     }
 

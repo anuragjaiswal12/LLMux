@@ -6,7 +6,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 
 @Service
 public class UsageLogService {
@@ -60,5 +62,23 @@ public class UsageLogService {
                     .param("keyId", usageEvent.keyId())
                     .update();
         }
+    }
+
+    /** One key's requests, newest first. "from" is included, "to" is not. */
+    public List<UsageLog> find(long keyId, OffsetDateTime from, OffsetDateTime to, int limit){
+        return jdbcClient.sql("""
+                SELECT request_id, virtual_key_id AS key_id, team_id, model, provider_code, status,
+                       prompt_tokens, completion_tokens, cost_micros, streamed, latency_ms, created_at
+                FROM usage_logs
+                WHERE virtual_key_id = :keyId AND created_at >= :from AND created_at < :to
+                ORDER BY created_at DESC, id DESC
+                LIMIT :limit
+                """)
+                .param("keyId", keyId)
+                .param("from", from)
+                .param("to", to)
+                .param("limit", limit)
+                .query(UsageLog.class)
+                .list();
     }
 }
