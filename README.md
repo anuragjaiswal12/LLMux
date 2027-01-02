@@ -6,13 +6,15 @@ Teams call LLMux exactly like the OpenAI API. LLMux forwards each request to an 
 
 > **Status: in development.** Providers, models and routes live in PostgreSQL and are reloaded every 30 seconds, so routing changes need no restart. Every `/v1` request needs a virtual API key, and each key has its own requests-per-minute and tokens-per-minute limits and a spending budget that it cannot go over. An admin can change a key's limits through the API, and they apply to its next request. Responses can be streamed token by token, and every stream is billed for what it actually used, even when the client hangs up halfway.
 > When a provider fails, the same model is answered by the next provider in its route list, and a circuit breaker stops LLMux from calling a provider that is down.
-> Coming next: usage tracking.
+> Every request is recorded: a usage event goes through Kafka into PostgreSQL without slowing the response, so a key's spend survives a Redis restart.
+> Coming next: response caching, encrypted provider secrets and more providers.
 
 ## Tech stack
 
 - Java 21, Spring Boot 4, virtual threads (one per open stream)
 - PostgreSQL with Flyway migrations, accessed through `JdbcClient`
 - Redis for rate-limit counters and budgets, updated atomically by Lua scripts
+- Kafka (single node, KRaft) to carry one usage event per request to PostgreSQL
 - jtokkit to count streamed tokens when a provider doesn't report usage
 - Resilience4j for retries and one circuit breaker per provider
 - Ollama for free local models; WireMock as a provider that always fails, to show the fallback
@@ -139,7 +141,7 @@ Things to know:
 
 - **Reservations are worst case.** A request without `max_tokens` reserves for a 1024-token reply, even if the real reply is ten tokens. Near the end of a budget, that means `402` arrives while some money is left over: no request's worst case fits anymore. Setting `max_tokens` close to the reply you expect lets a key use more of its budget.
 - **`402`, not `429`.** OpenAI itself returns `429 insufficient_quota` when credit runs out, and the OpenAI SDKs retry 429s automatically. Retrying can't help when the budget is gone, so LLMux uses `402` and keeps OpenAI's `type`.
-- **Spend isn't saved to PostgreSQL yet.** Until the usage pipeline lands (v0.8), restarting Redis resets every key's spend.
+- **Spend survives a Redis restart.** The usage pipeline adds every charge to PostgreSQL (see [Usage tracking](#usage-tracking)), and a key's budget is loaded from there on its first request after a restart. Charges that hadn't reached PostgreSQL by then are not counted.
 - **A call that outlives the TTL can overshoot.** If a provider call takes longer than `llmux.reservation-ttl`, its hold is released and other requests may spend that money; the slow call is still charged when it finishes, because the provider bills it either way. The TTL is set well above the provider timeout (120 s), and no new provider call starts after `llmux.fallback-window`, so this only happens if the gateway stalls.
 
 ## Streaming
@@ -174,6 +176,56 @@ The count uses jtokkit's `o200k_base` tokenizer for every model, so for non-Open
 
 Limits to know: if a provider sends no usage, or the stream is cut off, the count can be slightly below what the provider bills (its chat template adds tokens LLMux can't see). Events split over several `data:` lines aren't supported; OpenAI, Ollama and Azure always send one line per event.
 
+## Usage tracking
+
+Every request that passes the key check and body validation is recorded, whether it was answered, failed or rejected. The request only hands an event to Kafka; a consumer in the same app writes it to PostgreSQL a moment later:
+
+```
+request ──► settle in Redis ──► response
+   │
+   └──► Kafka: llmux.usage ──► consumer ──► usage_logs (one row per request)
+                                       └──► virtual_keys.budget_spent_micros
+```
+
+Redis decides whether a request may spend; PostgreSQL keeps the permanent record. Each row holds the request id, key, team, model, provider, tokens, cost, latency and a `status`: `success`, or the error type, such as `rate_limit_exceeded` or `client_disconnected`. Requests that weren't charged have a cost of 0. Prompts and answers are never stored.
+
+Requests with a missing or invalid key (`401`), and bodies that fail validation, are not recorded.
+
+Look up one key's requests, newest first:
+
+```bash
+curl -s "localhost:8080/api/usage/logs?keyId=1&from=2027-01-01T00:00:00Z&limit=20" -H "$ADMIN"
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `keyId` | required | The key's id |
+| `from` | 7 days before `to` | Start of the period, included |
+| `to` | now | End of the period, not included |
+| `limit` | `100` | At most `1000` |
+
+Send dates in UTC with a `Z`: in a URL, the `+` in `+05:30` is read as a space.
+
+**When something fails:**
+
+| What fails | What happens |
+|---|---|
+| Kafka is down | Requests still succeed, up to about 1 second slower. The event is written to the error log as JSON (`Usage event not sent`), so it can be put back by hand |
+| Kafka delivers an event twice | It is saved and charged once: `request_id` is unique, and the row and the spend are written in one transaction |
+| PostgreSQL is down | The consumer retries every 5 seconds until it's back; events wait in Kafka |
+| An event can't be read, or PostgreSQL rejects it | It moves to the `llmux.usage.dlt` topic, and the next event is processed |
+
+To put a lost event back, send its JSON from the log to the topic. Sending it twice does no harm:
+
+```bash
+echo '{"requestId":"...", ...}' | docker compose exec -T kafka \
+  /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic llmux.usage
+```
+
+In Git Bash on Windows, put `MSYS_NO_PATHCONV=1` before `docker`, or it rewrites the `/opt/...` path.
+
+Limits to know: an event still in memory when LLMux crashes is lost. Until a lost event is put back, PostgreSQL shows less spend than Redis. `usage_logs` has no cleanup job yet, and a client that keeps retrying a `429` adds a row for every attempt.
+
 ## Changing a key's limits
 
 `PUT /api/keys/{id}` replaces a key's budget, RPM and TPM. Send all three:
@@ -189,7 +241,7 @@ The change applies to the key's next request, with no restart. LLMux writes Post
 
 **Requirements:** Java 21, Docker, Python 3 (for the demo)
 
-**1. Start PostgreSQL, Redis, Ollama and WireMock, and pull the models**
+**1. Start PostgreSQL, Redis, Kafka, Ollama and WireMock, and pull the models**
 
 ```bash
 docker compose up -d
@@ -287,7 +339,15 @@ curl -s -X PUT localhost:8080/api/keys/3 -H "$ADMIN" -H "$JSON" \
 
 Run the loop again: every request returns `200`, and `HGETALL` shows the new `limit`.
 
-**7. Revoke the key**
+**7. See the recorded usage**
+
+```bash
+curl -s "localhost:8080/api/usage/logs?keyId=3" -H "$ADMIN"     # use the key's id
+```
+
+The answered requests have the status `success` and a cost; the `402`s from step 6 show `insufficient_quota` and a cost of 0. Each `requestId` is the `x-request-id` the client got.
+
+**8. Revoke the key**
 
 ```bash
 curl -s -X POST localhost:8080/api/keys/1/revoke -H "$ADMIN"
@@ -295,7 +355,7 @@ curl -s -X POST localhost:8080/api/keys/1/revoke -H "$ADMIN"
 
 Use the key's `id` from the create response. The next request with that key returns `401`.
 
-**8. Use the OpenAI Python SDK**
+**9. Use the OpenAI Python SDK**
 
 ```bash
 python -m venv .venv
@@ -323,7 +383,7 @@ The tokens print as they're generated, followed by the token usage. Run it again
 docker compose exec redis redis-cli HGETALL "budget:{1}"   # use the key's id; reserved is back to 0
 ```
 
-**9. Change routing without a restart**
+**10. Change routing without a restart**
 
 ```bash
 docker compose exec postgres psql -U llmux -d llmux \
@@ -348,7 +408,7 @@ Avoid `docker compose down -v`: it also deletes the `ollama-data` volume and the
 ./mvnw clean test
 ```
 
-Docker must be running, but the Compose stack doesn't need to be: Testcontainers starts its own PostgreSQL 17 and Redis 7.4 for the test run. The suite includes two concurrency tests:
+Docker must be running, but the Compose stack doesn't need to be: Testcontainers starts its own PostgreSQL 17, Redis 7.4 and Kafka 4.4 for the test run. The suite includes two concurrency tests:
 
 - 50 requests at the same moment through a key limited to 10 per minute: exactly 10 get through.
 - 100 requests at the same moment against a budget that fits 10 worst-case holds, run 10 times: the key never spends more than its limit, every charge is counted exactly once, and every hold is released.
@@ -359,6 +419,8 @@ Streaming tests run LLMux on a real port against a WireMock provider: a stream w
 
 Fallback tests cover which errors are retried, passed to the next provider or returned to the client, and which price is charged. One end-to-end test opens a breaker with five failures, reloads the routing table to prove the breaker survives it, then lets the provider recover and checks that it's used again.
 
+Usage tests run the whole path from a request to PostgreSQL with only the provider faked: spend survives a Redis wipe, a duplicate event is charged once, and a failed request is saved at no cost. Others cover Kafka being down, events being retried while PostgreSQL is down, and unreadable events moving to the dead-letter topic.
+
 ## API
 
 | Method | Path | Who | Description |
@@ -368,6 +430,7 @@ Fallback tests cover which errors are retried, passed to the next provider or re
 | POST | `/api/keys` | Admin key | Create a key; the raw key is returned once |
 | PUT | `/api/keys/{id}` | Admin key | Change a key's budget, RPM and TPM |
 | POST | `/api/keys/{id}/revoke` | Admin key | Revoke a key |
+| GET | `/api/usage/logs` | Admin key | One key's recorded requests, newest first |
 | GET | `/actuator/health` | Anyone | Health check, including the database and Redis |
 
 Errors use OpenAI's error shape, so OpenAI SDKs raise proper exceptions:
@@ -381,7 +444,7 @@ Every response, errors included, carries an `x-request-id`. The gateway's log li
 | Status | `type` | When |
 |---|---|---|
 | 400 | `model_not_found` | The model doesn't exist or has no active provider |
-| 400 | `invalid_request_error` | The request body failed validation (for example, `max_tokens` below 1), or the provider rejected the request; the message gives the reason |
+| 400 | `invalid_request_error` | The request body failed validation (for example, `max_tokens` below 1), the provider rejected the request, or `from` is not before `to` on `/api/usage/logs`; the message gives the reason |
 | 401 | `invalid_api_key` | Missing, unknown, revoked or expired virtual key |
 | 401 | `invalid_admin_key` | Missing or wrong admin key on `/api` |
 | 402 | `insufficient_quota` | The key's budget can't cover this request's worst-case cost |
@@ -410,7 +473,7 @@ On a stream that has already started, two more errors can arrive as a final even
 - [x] v0.5: Budget proven under 100 parallel requests, limits editable through the API
 - [x] v0.6: SSE streaming on virtual threads; every stream billed exactly once, even when cut off
 - [x] v0.7: Multi-provider fallback with retries and circuit breakers, for normal and streaming calls
-- [ ] v0.8: Kafka usage pipeline into PostgreSQL
+- [x] v0.8: Kafka usage pipeline into PostgreSQL: every request recorded, spend survives a Redis restart
 - [ ] v1.0: Docker image, load test results
 - [ ] v2.0: Admin, team and user web UI
 
