@@ -10,6 +10,7 @@ import dev.llmux.provider.ProviderException;
 import dev.llmux.ratelimit.TokenCounter;
 import dev.llmux.routing.PricedRoute;
 import dev.llmux.routing.Route;
+import dev.llmux.usage.UsageEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -65,9 +66,9 @@ public class StreamRelay {
         this.streamTimeout = streamTimeout;
     }
 
-    public ResponseEntity<SseEmitter> stream(VirtualKey virtualKey, ChatRequest incoming){
+    public ResponseEntity<SseEmitter> stream(VirtualKey virtualKey, ChatRequest incoming, String requestId){
         // Every check runs here, on the request thread, so a 400/402/403/429 is still a normal response
-        PreparedCall preparedCall = chatService.prepare(virtualKey, incoming);
+        PreparedCall preparedCall = chatService.prepare(virtualKey, incoming, requestId);
 
         // No SseEmitter timeout (-1): Spring marks the emitter completed before it calls onTimeout,
         // so a timeout event could never be sent from there. Our own deadline below replaces it.
@@ -99,7 +100,7 @@ public class StreamRelay {
             );
         } catch(RejectedExecutionException ex){
             // Shutting down: the stream never starts, so give the hold back
-            chatService.release(preparedCall);
+            chatService.release(preparedCall, "api_error");
             throw ex;
         }
 
@@ -160,7 +161,7 @@ public class StreamRelay {
 
         streamStopper.startBilling();
         PricedRoute answeredBy = answered.getNow(null);     // null if no provider sent anything
-        bill(preparedCall, answeredBy, streamState);        // exactly once, however the stream ended
+        bill(preparedCall, answeredBy, streamState, statusOf(failure, streamStopper));        // exactly once, however the stream ended
 
         if(answeredBy == null){
             // No headers sent yet: the request thread returns this as a normal error response
@@ -231,12 +232,31 @@ public class StreamRelay {
         }
     }
 
+    /** How the stream ended, for the usage event. */
+    private static String statusOf(RuntimeException failure, StreamStopper streamStopper){
+        if(failure == null){
+            return UsageEvent.SUCCESS;
+        }
+        if(streamStopper.wasTimedOut()){
+            return "timeout";
+        }
+        // Stopped by the container, a failed write, or a write to a response that's already closed
+        if(
+                streamStopper.wasStopped()
+                || failure instanceof UncheckedIOException
+                || failure instanceof IllegalStateException
+        ){
+            return "client_disconnected";
+        }
+        return ChatService.errorType(failure);
+    }
+
     /** Nothing if the provider never answered; otherwise its usage, or our count of what was streamed. */
-    private void bill(PreparedCall preparedCall, PricedRoute pricedRoute, StreamState streamState){
+    private void bill(PreparedCall preparedCall, PricedRoute pricedRoute, StreamState streamState, String status){
         try{
             if(!streamState.started()){
                 // Refused, an error status, or stopped before the first chunk: nothing was streamed
-                chatService.release(preparedCall);
+                chatService.release(preparedCall, status);
                 return;
             }
             Usage usage = streamState.usage();
@@ -250,7 +270,7 @@ public class StreamRelay {
                         usage.completionTokens()
                 );
             }
-            chatService.settle(preparedCall, pricedRoute, usage);
+            chatService.settle(preparedCall, pricedRoute, usage, status);
         } catch(RuntimeException ex){
             // Redis unreachable: the hold is released when its TTL passes, and this stream goes uncharged
             log.error("Could not bill reservation {}: {}", preparedCall.reservation().id(), ex.toString());

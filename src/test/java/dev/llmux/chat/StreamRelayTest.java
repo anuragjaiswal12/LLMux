@@ -11,16 +11,21 @@ import dev.llmux.key.VirtualKeyService;
 import dev.llmux.ratelimit.TokenCounter;
 import dev.llmux.routing.ModelRegistry;
 import dev.llmux.team.TeamService;
+import dev.llmux.usage.UsageEvent;
+import dev.llmux.usage.UsagePublisher;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.TestPropertySource;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.*;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.wireMockConfig;
@@ -90,6 +95,9 @@ public class StreamRelayTest extends IntegrationTest {
     TokenCounter tokenCounter;
     @Autowired
     StringRedisTemplate redisTemplate;
+
+    @MockitoBean
+    UsagePublisher usagePublisher;
 
     private final HttpClient httpClient = HttpClient
             .newBuilder()
@@ -187,6 +195,7 @@ public class StreamRelayTest extends IntegrationTest {
         assertThat(response.body().trim()).endsWith("[DONE]");
         assertThat(budget("spent")).isEqualTo(10 + 2 * 5);  // usage: 10 prompt, 5 completion
         assertThat(budget("reserved")).isZero();
+        assertThat(recordedEvent().status()).isEqualTo("success");
     }
 
     @Test
@@ -212,6 +221,7 @@ public class StreamRelayTest extends IntegrationTest {
         assertThat(budget("spent"))
                 .isPositive()
                 .isLessThan(cost(tokenCounter.count(PREPARED, "word ".repeat(40))));
+        assertThat(recordedEvent().status()).isEqualTo("client_disconnected");
     }
 
     @Test
@@ -225,6 +235,7 @@ public class StreamRelayTest extends IntegrationTest {
                 .doesNotContain("[DONE]");
         awaitNoHold();
         assertThat(budget("spent")).isPositive();       // chunks arrived before the deadline, so they're charged
+        assertThat(recordedEvent().status()).isEqualTo("timeout");
     }
 
     @Test
@@ -277,6 +288,7 @@ public class StreamRelayTest extends IntegrationTest {
         provider.verify(0, postRequestedFor(urlEqualTo(BACKUP)));
         assertThat(budget("spent")).isPositive();
         assertThat(budget("reserved")).isZero();
+        assertThat(recordedEvent().status()).isEqualTo("provider_error");
     }
 
     @Test
@@ -304,9 +316,16 @@ public class StreamRelayTest extends IntegrationTest {
         provider.verify(0, postRequestedFor(urlEqualTo(BACKUP)));       // out of time: don't start another
         assertThat(budget("spent")).isZero();
         assertThat(budget("reserved")).isZero();
+        assertThat(recordedEvent().status()).isEqualTo("timeout");
     }
 
     // ---- helpers ----
+    /** Exactly one event per stream. Mockito.verify in full: WireMock has a static verify() too. */
+    private UsageEvent recordedEvent(){
+        ArgumentCaptor<UsageEvent> usageEventArgumentCaptor = ArgumentCaptor.forClass(UsageEvent.class);
+        Mockito.verify(usagePublisher, Mockito.timeout(2000)).publish(usageEventArgumentCaptor.capture());
+        return usageEventArgumentCaptor.getValue();
+    }
 
     private static final String USAGE = """
             {"id":"c1","object":"chat.completion.chunk","model":"upstream-model","choices":[],

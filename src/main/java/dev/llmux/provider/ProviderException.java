@@ -23,4 +23,13 @@ public class ProviderException extends RuntimeException{
     public Kind kind() {
         return kind;
     }
+
+    /** The error type the client sees, also stored as the request's status. */
+    public String errorType(){
+        return switch(kind){
+            case BAD_REQUEST -> "invalid_request_error";
+            case CIRCUIT_OPEN -> "provider_unavailable";
+            default -> "provider_error";
+        };
+    }
 }

@@ -526,3 +526,70 @@
 - **Differently:** test slow failures as well as fast ones; an instant mock can't show a timing bug.
   Write down every timeout in one place before adding another.
 - **Time:** planned 10.5 h; actual 6.5 h.
+
+## Sprint 8 (v0.8) — Kafka usage pipeline
+- **Shipped:**
+    - Kafka 4.4.0 (one KRaft node) in docker-compose and Testcontainers, and the topic
+      `llmux.usage` with 3 partitions, created at startup by a `NewTopic` bean.
+    - `UsageEvent`: one per request that passes authentication and validation, whether it was
+      answered, failed or rejected (402, 403, 429, unknown model). `status` is `success` or the
+      error type; the cost is 0 when nothing was charged. It holds no prompt text.
+    - `UsagePublisher` sends the event as JSON, keyed by virtual key id. A Kafka problem never
+      fails a chat request: the whole event goes to the error log instead.
+    - `ChatService` publishes in exactly three places: `prepare` (rejected), `release` (failed)
+      and `settle` (charged). Streams go through the same methods, so each publishes once too.
+    - Flyway V9 `usage_logs`, with `request_id` unique. `UsageConsumer` and `UsageLogService`
+      insert the row and add the cost to `virtual_keys.budget_spent_micros` in one transaction.
+      Closes the Sprint 4 gap where a Redis restart gave every key its budget back.
+    - `UsageErrorConfig`: temporary database errors are retried every 5 s without limit;
+      everything else moves to `llmux.usage.dlt`, so one bad event can't block its partition.
+    - `GET /api/usage/logs` with the admin key: one key's requests in a period, newest first.
+    - Tests: the publisher, the real producer timeout, the consumer's retries and dead letters,
+      the endpoint, and `UsagePipelineTest` from request to PostgreSQL. 148 tests.
+- **Broke:**
+    - A Sprint 7 bug: when one provider really failed and another was skipped, the client got 503
+      instead of 502. The condition in `tryRoutes()` was inverted, the opposite of its own comment
+      and of this log, and no test covered the mix.
+      Lesson: a decision written in a comment needs a test.
+    - With Kafka stopped, a request returned 200 but took 60 seconds. The producer settings were
+      indented 2 spaces too little in `application.yml`, so `max.block.ms` was ignored without an
+      error and Kafka kept its default. Found by comparing the event's `createdAt` with the log
+      line's time. Fix: the indentation, and `UsageProducerConfigTest`, which checks the setting
+      the app really loads; `UsagePublisherTest` sets its own, so it could never notice.
+      Lesson: check how long a response takes, not just its status.
+    - "PostgreSQL is down" went straight to the dead-letter topic instead of being retried. The
+      mistake was in `UsageErrorConfig`, and `UsageConsumerFailureTest` caught it before the commit.
+    - `UsageControllerTest` got an empty list: the stub used `eq(5)` for a `long` parameter. It
+      compiles, but an `Integer` 5 never equals a `Long` 5, so the mock returned its default.
+      Fix: `eq(5L)`. Lesson: when a mock returns nothing, check the stub's arguments first.
+    - Followed two different versions of the sprint's steps, then reset the branch and started
+      again. Lesson: one plan per sprint, written down before the first commit.
+- **Decisions:**
+    - Kafka instead of writing to PostgreSQL from the request: the response doesn't wait for the
+      database, and events wait in Kafka while PostgreSQL is down.
+    - Every request is logged, not only the charged ones, so refused and failed calls can be
+      explained later.
+    - At-least-once delivery plus a unique `request_id`, not Kafka transactions: a repeated event
+      changes nothing, so each one is charged once in effect.
+    - Keyed by virtual key id: one key's events stay in one partition, in order, and up to three
+      consumers share the work.
+    - The spend is added in SQL (`budget_spent_micros + cost`), not read and written back, so two
+      consumers can't overwrite each other.
+    - Publish before the Redis settle: if Redis fails, the charge is still on record.
+    - `max.block.ms` is 1 s. Much lower could lose events right after startup, when the first
+      `send()` has to fetch the topic's details.
+    - Retry only errors that can fix themselves, and send the rest to the dead-letter topic, even
+      ones nobody thought of: retried forever, they would block every event behind them.
+    - `keyId` is required on `/api/usage/logs`, because the index starts with it.
+    - Plain JSON strings, not Spring's JSON serializer: the messages don't depend on Java class
+      names, and can be read and put back with the console tools.
+    - Known gaps: events still in memory are lost if the gateway crashes; the outbox pattern would
+      fix that, at the cost of a database write per request. While Kafka is down, each request
+      takes up to 1 s longer, and its event has to be put back from the log by hand. Nothing
+      replays the dead-letter topic or alerts on it. `usage_logs` has no cleanup job, and a client
+      in a 429 loop adds a row per attempt. Kafka has no volume, so removing its container drops
+      events that weren't read yet. A missing or malformed query parameter on `/api/usage/logs`
+      returns Spring's error format, not OpenAI's.
+- **Differently:** stop each dependency once and time the request, not only check its status. Test
+  the configuration the app really loads, because YAML mistakes are silent.
+- **Time:** planned 10 h; actual 6 h.

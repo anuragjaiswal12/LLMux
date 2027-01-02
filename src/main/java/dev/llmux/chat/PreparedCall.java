@@ -2,11 +2,12 @@ package dev.llmux.chat;
 
 import dev.llmux.api.dto.ChatRequest;
 import dev.llmux.budget.Reservation;
+import dev.llmux.key.VirtualKey;
 import dev.llmux.ratelimit.RateLimitStatus;
-import dev.llmux.routing.Price;
 import dev.llmux.routing.PricedRoute;
 import dev.llmux.routing.Route;
 
+import java.time.Instant;
 import java.util.List;
 
 /**
@@ -14,6 +15,9 @@ import java.util.List;
  * Whoever holds one must end it with exactly one settle or release.
  */
 public record PreparedCall(
+        String requestId,
+        VirtualKey virtualKey,
+        Instant startedAt,
         ChatRequest request,        // max_tokens already defaulted
         List<PricedRoute> routes,   // priority order, never empty
         RateLimitStatus rateLimits,
